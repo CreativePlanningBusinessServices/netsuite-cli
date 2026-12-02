@@ -22,6 +22,11 @@ pub fn builtin_client_id() -> Option<&'static str> {
 /// Resolution order for the client ID every `account add` (and cert command) needs:
 /// explicit `--client-id` flag → the build's embedded client ID. Pure so both the flag-wins
 /// rule and the no-builtin error stay testable regardless of the test build's environment.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`](crate::error::CliError::Usage) if neither `flag` nor `builtin` is
+/// set.
 pub fn resolve_client_id(
     flag: Option<&str>,
     builtin: Option<&str>,
