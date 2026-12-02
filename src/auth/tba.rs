@@ -21,10 +21,16 @@ pub struct MintedToken {
 
 /// Interactive TBA (Token-Based Authentication) authorization: obtains a request token,
 /// sends the user to NetSuite to authorize it, then exchanges the resulting verifier for a
-/// minted access token. Mirrors authcode::run_login_flow's flow structure (see that function for
+/// minted access token. Mirrors `authcode::run_login_flow`'s flow structure (see that function for
 /// the loopback-vs-paste mechanics) but drives NetSuite's three-step OAuth 1.0a REST endpoints
 /// instead of OAuth 2.0. Not directly unit-testable since it opens a browser and blocks on a
 /// redirect — the step functions and pure helpers below carry the test coverage instead.
+///
+/// # Errors
+///
+/// Returns any error from [`obtain_request_token`] or [`exchange_for_access_token`], and
+/// [`CliError::Network`] or [`CliError::Auth`] if the loopback listener or pasted redirect fails
+/// or the callback is rejected (see [`parse_tba_callback`]).
 pub async fn run_tba_flow(
     http: &reqwest::Client,
     restlet_base: &str,
@@ -72,6 +78,14 @@ pub async fn run_tba_flow(
     .await
 }
 
+/// Step 1 of TBA authorization: asks NetSuite for a request token, signed with the consumer
+/// credentials.
+///
+/// # Errors
+///
+/// Returns [`CliError::Network`] if the request cannot be sent or its response cannot be read, and
+/// [`CliError::Auth`] if the endpoint returns a non-success status, does not confirm the callback
+/// URL, or omits `oauth_token` or `oauth_token_secret`.
 pub async fn obtain_request_token(
     http: &reqwest::Client,
     restlet_base: &str,
@@ -101,6 +115,14 @@ pub async fn obtain_request_token(
     })
 }
 
+/// Step 3 of TBA authorization: exchanges the authorized request token and its verifier for a
+/// minted access token.
+///
+/// # Errors
+///
+/// Returns [`CliError::Network`] if the request cannot be sent or its response cannot be read, and
+/// [`CliError::Auth`] if the endpoint returns a non-success status or omits `oauth_token` or
+/// `oauth_token_secret`.
 pub async fn exchange_for_access_token(
     http: &reqwest::Client,
     restlet_base: &str,
@@ -166,6 +188,7 @@ async fn signed_form_post(
         .collect())
 }
 
+#[must_use]
 pub fn tba_authorize_url(app_base: &str, request_token: &str, state: &str) -> String {
     let query = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("oauth_token", request_token)
@@ -174,6 +197,13 @@ pub fn tba_authorize_url(app_base: &str, request_token: &str, state: &str) -> St
     format!("{app_base}/app/login/secure/authorizetoken.nl?{query}")
 }
 
+/// Validates NetSuite's TBA redirect query and returns its `oauth_verifier`.
+///
+/// # Errors
+///
+/// Returns [`CliError::Auth`] if `state` does not match `expected_state`, if the callback has no
+/// `oauth_token` or `oauth_verifier` (typically a denied consent), or if its `oauth_token` differs
+/// from `expected_token`.
 pub fn parse_tba_callback(
     query: &str,
     expected_token: &str,
@@ -191,23 +221,22 @@ pub fn parse_tba_callback(
     // (or a missing verifier) before the token-mismatch check below — otherwise a denial gets
     // misdiagnosed as a CSRF-style token-mismatch error instead of consent-denied guidance. Only
     // report a mismatch once an oauth_token is actually present and differs from expected.
-    let oauth_token = pairs.get("oauth_token").map(String::as_str);
-    if oauth_token.is_none() || !pairs.contains_key("oauth_verifier") {
+    let (Some(oauth_token), Some(verifier)) =
+        (pairs.get("oauth_token"), pairs.get("oauth_verifier"))
+    else {
         return Err(CliError::Auth(
             "no oauth_verifier in TBA callback (consent denied?)".into(),
         ));
-    }
-    if oauth_token != Some(expected_token) {
+    };
+    if oauth_token != expected_token {
         return Err(CliError::Auth(
             "TBA callback returned a different request token, aborting".into(),
         ));
     }
-    Ok(pairs
-        .get("oauth_verifier")
-        .cloned()
-        .expect("oauth_verifier presence checked above"))
+    Ok(verifier.clone())
 }
 
+#[must_use]
 pub fn generate_tba_state() -> String {
     const CHARSET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     let mut rng = rand::rng();
@@ -223,6 +252,7 @@ fn required(pairs: &HashMap<String, String>, field: &str) -> Result<String, CliE
         .ok_or_else(|| CliError::Auth(format!("TBA response missing expected field '{field}'")))
 }
 
+#[must_use]
 pub fn token_passport_signature(
     account_id: &str,
     consumer_key: &str,
@@ -237,6 +267,7 @@ pub fn token_passport_signature(
     hmac_sha256_base64(&signing_key, &base_string)
 }
 
+#[must_use]
 pub fn oauth_signature(
     http_method: &str,
     url: &str,
@@ -248,7 +279,7 @@ pub fn oauth_signature(
         .iter()
         .map(|(name, value)| (*name, value.as_str()))
         .collect();
-    sorted_params.sort();
+    sorted_params.sort_unstable();
     let parameter_string = sorted_params
         .iter()
         .map(|(name, value)| format!("{}={}", percent_encode(name), percent_encode(value)))
@@ -267,6 +298,7 @@ pub fn oauth_signature(
     hmac_sha256_base64(&signing_key, &base_string)
 }
 
+#[must_use]
 pub fn oauth_authorization_header(params: &[(&str, String)], signature: &str) -> String {
     let mut header_params: Vec<String> = params
         .iter()
@@ -279,6 +311,10 @@ pub fn oauth_authorization_header(params: &[(&str, String)], signature: &str) ->
     format!("OAuth {}", header_params.join(", "))
 }
 
+#[must_use]
+// `KeyInit::new_from_slice` returns `Result` because the trait also covers fixed-key-size ciphers,
+// but HMAC hashes down or zero-pads any key to its block size, so `InvalidLength` is unreachable.
+#[allow(clippy::expect_used, clippy::missing_panics_doc)]
 pub fn hmac_sha256_base64(key: &str, message: &str) -> String {
     let mut mac =
         Hmac::<Sha256>::new_from_slice(key.as_bytes()).expect("HMAC accepts keys of any length");
@@ -286,6 +322,7 @@ pub fn hmac_sha256_base64(key: &str, message: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes())
 }
 
+#[must_use]
 pub fn percent_encode(raw: &str) -> String {
     raw.bytes()
         .map(|byte| match byte {
@@ -297,6 +334,7 @@ pub fn percent_encode(raw: &str) -> String {
         .collect()
 }
 
+#[must_use]
 pub fn generate_nonce() -> String {
     const CHARSET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     let mut rng = rand::rng();
