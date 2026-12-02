@@ -28,6 +28,11 @@ impl MetadataFormat {
     }
 }
 
+/// Lists the record type names in NetSuite's metadata catalog.
+///
+/// # Errors
+///
+/// Returns any error from the catalog request (see [`NsClient::request`]).
 pub async fn list_types(client: &NsClient) -> Result<Value, CliError> {
     let response = client
         .request(
@@ -48,6 +53,15 @@ pub async fn list_types(client: &NsClient) -> Result<Value, CliError> {
     Ok(json!({"recordTypes": record_type_names}))
 }
 
+/// Returns the metadata for `record_type` in the given `format`, served from the cache in
+/// `cache_dir` when it is younger than `cache_ttl` and `refresh` is false.
+///
+/// Cache reads and writes are best-effort: a missing, stale or unreadable cache falls through to
+/// the request, and a failed cache write is ignored.
+///
+/// # Errors
+///
+/// Returns any error from the metadata request (see [`NsClient::request`]).
 pub async fn describe_type(
     client: &NsClient,
     record_type: &str,
@@ -70,11 +84,10 @@ pub async fn describe_type(
         )
         .await?;
     let metadata = response.body.unwrap_or(Value::Null);
-    let _ = std::fs::create_dir_all(cache_dir);
-    let _ = std::fs::write(
-        &cache_file,
-        serde_json::to_vec(&metadata).expect("metadata is serializable"),
-    );
+    if let Ok(serialized_metadata) = serde_json::to_vec(&metadata) {
+        let _ = std::fs::create_dir_all(cache_dir);
+        let _ = std::fs::write(&cache_file, serialized_metadata);
+    }
     Ok(metadata)
 }
 
