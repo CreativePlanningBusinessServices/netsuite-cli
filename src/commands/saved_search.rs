@@ -10,6 +10,15 @@ const MIN_PAGE_SIZE: u64 = 5; // SOAP searchPreferences minimum
 const MAX_PAGE_SIZE: u64 = 1000; // SOAP searchPreferences maximum
 const MAX_PAGES: u64 = 1000; // same defensive cap as suiteql.rs
 
+/// Runs a saved search over SOAP and returns its rows. With `fetch_all` it follows pagination, up
+/// to a page cap, and merges the pages; otherwise it returns the first page.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if `record_type` is unknown, `saved_search_id` is neither a numeric
+/// internal id nor a `customsearch_*` script id, or `limit` is outside the SOAP page-size range.
+/// Returns any error from the search requests, with `fetch_all` failing the whole call if any
+/// page fails.
 pub async fn run(
     soap: &SoapClient,
     saved_search_id: &str,
@@ -35,7 +44,7 @@ pub async fn run(
         .search(&search_type, id_attribute, saved_search_id, page_size)
         .await?;
     if !fetch_all {
-        return Ok(page_output(&first_page, first_page.rows.clone()));
+        return Ok(page_output(&first_page, &first_page.rows));
     }
 
     let mut merged_rows = first_page.rows.clone();
@@ -81,7 +90,7 @@ fn saved_search_id_attribute(saved_search_id: &str) -> Result<&'static str, CliE
     }
 }
 
-fn page_output(page: &SoapSearchResult, items: Vec<Value>) -> Value {
+fn page_output(page: &SoapSearchResult, items: &[Value]) -> Value {
     json!({
         "items": items, "count": page.rows.len(),
         "totalRecords": page.total_records, "totalPages": page.total_pages,
