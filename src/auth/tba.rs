@@ -85,7 +85,7 @@ pub async fn obtain_request_token(
         ("oauth_consumer_key", consumer_key.to_string()),
         ("oauth_nonce", generate_nonce()),
         ("oauth_signature_method", "HMAC-SHA256".to_string()),
-        ("oauth_timestamp", epoch_seconds().to_string()),
+        ("oauth_timestamp", super::now_epoch().to_string()),
         ("oauth_version", "1.0".to_string()),
     ];
     let pairs = signed_form_post(http, &url, oauth_params, consumer_secret, "").await?;
@@ -114,7 +114,7 @@ pub async fn exchange_for_access_token(
         ("oauth_consumer_key", consumer_key.to_string()),
         ("oauth_nonce", generate_nonce()),
         ("oauth_signature_method", "HMAC-SHA256".to_string()),
-        ("oauth_timestamp", epoch_seconds().to_string()),
+        ("oauth_timestamp", super::now_epoch().to_string()),
         ("oauth_token", request_token.token.clone()),
         ("oauth_verifier", verifier.to_string()),
         ("oauth_version", "1.0".to_string()),
@@ -167,12 +167,11 @@ async fn signed_form_post(
 }
 
 pub fn tba_authorize_url(app_base: &str, request_token: &str, state: &str) -> String {
-    let mut url = url::Url::parse(&format!("{app_base}/app/login/secure/authorizetoken.nl"))
-        .expect("valid base");
-    url.query_pairs_mut()
+    let query = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("oauth_token", request_token)
-        .append_pair("state", state);
-    url.to_string()
+        .append_pair("state", state)
+        .finish();
+    format!("{app_base}/app/login/secure/authorizetoken.nl?{query}")
 }
 
 pub fn parse_tba_callback(
@@ -304,13 +303,6 @@ pub fn generate_nonce() -> String {
     (0..20)
         .map(|_| CHARSET[rng.random_range(0..CHARSET.len())] as char)
         .collect()
-}
-
-pub fn epoch_seconds() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("system clock after 1970")
-        .as_secs()
 }
 
 #[cfg(test)]

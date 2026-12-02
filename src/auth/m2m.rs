@@ -1,7 +1,7 @@
+use crate::auth::now_epoch;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use serde_json::json;
@@ -41,10 +41,7 @@ impl M2mProvider {
     }
 
     async fn fetch_fresh_token(&self) -> Result<String, CliError> {
-        let now_epoch = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now_epoch = now_epoch();
         let assertion = build_assertion(&self.config, now_epoch)?;
         let response = self
             .http
@@ -90,10 +87,7 @@ impl TokenProvider for M2mProvider {
         &'life self,
     ) -> Pin<Box<dyn Future<Output = Result<String, CliError>> + Send + 'life>> {
         Box::pin(async move {
-            let now_epoch = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs();
+            let now_epoch = now_epoch();
             if let Some(cached) = self.store.get_token(&self.alias)?
                 && cached.is_valid_at(now_epoch)
             {

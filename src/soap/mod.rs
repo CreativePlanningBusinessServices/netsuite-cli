@@ -74,7 +74,7 @@ impl SoapClient {
 
     fn passport(&self) -> TokenPassport {
         let nonce = tba::generate_nonce();
-        let timestamp = tba::epoch_seconds();
+        let timestamp = crate::auth::now_epoch();
         let signature = tba::token_passport_signature(
             &self.account_id,
             &self.consumer_key,

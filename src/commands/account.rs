@@ -1,7 +1,7 @@
+use crate::auth::now_epoch;
 use std::io::IsTerminal;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
@@ -446,10 +446,7 @@ fn store_auth_code_account(
     // credentials around; the fresh token is set right below, but clear first for consistency
     // with add_m2m and in case set_token below is ever skipped or fails.
     store.delete_token(alias)?;
-    let now_epoch = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
+    let now_epoch = now_epoch();
     store.set_token(
         alias,
         &CachedToken {
