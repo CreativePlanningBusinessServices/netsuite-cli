@@ -1,4 +1,4 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true
-doc-valid-idents = ["NetSuite", "SuiteQL", "SuiteScript", "RESTlet", "RESTlets", "NETSUITE_LIVE_ALIAS", "live_smoke", ".."]
+doc-valid-idents = ["NetSuite", "SuiteQL", "SuiteScript", "RESTlet", "RESTlets", "SearchAdvanced", "NETSUITE_LIVE_ALIAS", "live_smoke", ".."]

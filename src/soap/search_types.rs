@@ -4,7 +4,7 @@
 //! mapping CLI name to XSI type and namespace.
 //!
 //! Generation note: grep complexType name="*SearchAdvanced" across:
-//! https://webservices.netsuite.com/xsd/<module>/v2025_2_0/*.xsd
+//! `https://webservices.netsuite.com/xsd/<module>/v2025_2_0/*.xsd`
 //! CLI name = lowercased XSI type minus "SearchAdvanced" suffix.
 //! Namespace = XSD targetNamespace.
 
@@ -492,6 +492,7 @@ const SEARCH_TYPES: &[(&str, &str, &str)] = &[
     ),
 ];
 
+#[must_use]
 pub fn lookup(record_type: &str) -> Option<SearchType> {
     let wanted = record_type.to_ascii_lowercase();
     SEARCH_TYPES
@@ -503,6 +504,7 @@ pub fn lookup(record_type: &str) -> Option<SearchType> {
         })
 }
 
+#[must_use]
 pub fn known_type_names() -> String {
     SEARCH_TYPES
         .iter()
