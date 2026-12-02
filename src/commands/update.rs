@@ -7,8 +7,17 @@ use crate::error::CliError;
 pub const REPO_OWNER: &str = "CreativePlanningBusinessServices";
 pub const REPO_NAME: &str = "netsuite-cli";
 
-/// self_update's backend is blocking (synchronous HTTP + file I/O), so it runs on the
+/// `self_update`'s backend is blocking (synchronous HTTP + file I/O), so it runs on the
 /// blocking thread pool rather than tying up the async runtime.
+///
+/// Checks GitHub for a newer release and, unless `check_only` is set, installs it and then
+/// refreshes the installed skill (unless `skip_skill` is set).
+///
+/// # Errors
+///
+/// Returns [`CliError::Network`] if the updater cannot be configured, the release lookup or
+/// install fails, the current and latest versions cannot be compared, or the blocking update task
+/// panics. A failed skill refresh is not an error; it is reported in the returned JSON.
 pub async fn run(check_only: bool, skip_skill: bool) -> Result<Value, CliError> {
     tokio::task::spawn_blocking(move || {
         if check_only {
@@ -68,7 +77,7 @@ fn install_update(skip_skill: bool) -> Result<Value, CliError> {
 }
 
 /// The running process is the OLD binary and still holds the OLD embedded skill, so it cannot
-/// write the new one directly. self_update has already replaced the file at `exe`; run THAT
+/// write the new one directly. `self_update` has already replaced the file at `exe`; run THAT
 /// (now-new) binary's `skill install` so the fresh embedded skill lands. Never fatal — a failure
 /// here leaves the binary updated and only the skill stale.
 fn refresh_skill_via_new_binary(exe: &Path) -> Value {
@@ -81,9 +90,10 @@ fn refresh_skill_via_new_binary(exe: &Path) -> Value {
             if !done.stderr.is_empty() {
                 eprint!("{}", String::from_utf8_lossy(&done.stderr));
             }
-            serde_json::from_slice(&done.stdout)
-                .map(drop_skill_name)
-                .unwrap_or_else(|_| skill_refresh_error("skill install produced no JSON"))
+            serde_json::from_slice(&done.stdout).map_or_else(
+                |_| skill_refresh_error("skill install produced no JSON"),
+                drop_skill_name,
+            )
         }
         Ok(done) => skill_refresh_error(&format!(
             "skill install exited {}: {}",
