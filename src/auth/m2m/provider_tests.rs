@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
-use netsuite_cli::auth::TokenProvider;
-use netsuite_cli::auth::m2m::{M2mConfig, M2mProvider};
-use netsuite_cli::secrets::MemoryStore;
+use crate::auth::TokenProvider;
+use crate::auth::m2m::{M2mConfig, M2mProvider};
+use crate::secrets::MemoryStore;
 use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -60,6 +60,6 @@ async fn token_endpoint_error_maps_to_auth_error() {
     );
 
     let error = provider.access_token().await.unwrap_err();
-    assert!(matches!(error, netsuite_cli::error::CliError::Auth(_)));
+    assert!(matches!(error, crate::error::CliError::Auth(_)));
     assert!(error.to_string().contains("invalid_grant"));
 }

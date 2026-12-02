@@ -524,6 +524,9 @@ fn store_auth_code_account(
 }
 
 #[cfg(test)]
+mod command_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::auth::TokenResponse;

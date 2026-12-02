@@ -1,6 +1,3 @@
-use std::collections::HashMap;
-use std::sync::Mutex;
-
 use serde::{Deserialize, Serialize};
 
 use crate::error::CliError;
@@ -36,23 +33,93 @@ pub struct TbaSecrets {
 impl CachedToken {
     const LEEWAY_SECONDS: u64 = 60;
 
+    #[must_use]
     pub fn is_valid_at(&self, now_epoch: u64) -> bool {
         self.expires_at_epoch > now_epoch + Self::LEEWAY_SECONDS
     }
 }
 
+/// Storage for per-alias credentials and cached tokens.
+///
+/// Implementations should report failures as [`CliError::Auth`], which callers surface with the
+/// auth exit code. A missing entry is never an error: reads return `Ok(None)` and deletes return
+/// `Ok(())`, so callers can treat "nothing stored" as an ordinary state.
 pub trait SecretStore: Send + Sync {
+    /// Returns the stored account credentials for `alias`, if any.
+    ///
+    /// # Errors
+    ///
+    /// Implementations should return an error if the store cannot be reached or read, or if an
+    /// entry exists for `alias` but cannot be parsed. They should return `Ok(None)` when no entry
+    /// exists.
     fn get(&self, alias: &str) -> Result<Option<AccountSecrets>, CliError>;
+    /// Stores the account credentials for `alias`, replacing any existing ones.
+    ///
+    /// # Errors
+    ///
+    /// Implementations should return an error if the credentials cannot be persisted, and must not
+    /// report success unless a later `get` would return them.
     fn set(&self, alias: &str, secrets: &AccountSecrets) -> Result<(), CliError>;
+    /// Deletes everything stored for `alias`: its account credentials, cached access token and
+    /// TBA credentials.
+    ///
+    /// # Errors
+    ///
+    /// Implementations should return an error if the store cannot be reached or an existing entry
+    /// cannot be removed. They should return `Ok(())` when there is nothing to delete.
     fn delete(&self, alias: &str) -> Result<(), CliError>;
+    /// Returns the cached access token for `alias`, if any.
+    ///
+    /// # Errors
+    ///
+    /// Implementations should return an error if the store cannot be reached or read, or if an
+    /// entry exists for `alias` but cannot be parsed. They should return `Ok(None)` when no token
+    /// is cached.
     fn get_token(&self, alias: &str) -> Result<Option<CachedToken>, CliError>;
+    /// Caches an access token for `alias`, replacing any existing one.
+    ///
+    /// # Errors
+    ///
+    /// Implementations should return an error if the token cannot be persisted, and must not
+    /// report success unless a later `get_token` would return it.
     fn set_token(&self, alias: &str, token: &CachedToken) -> Result<(), CliError>;
+    /// Deletes the cached access token for `alias`.
+    ///
+    /// # Errors
+    ///
+    /// Implementations should return an error if the store cannot be reached or an existing token
+    /// cannot be removed. They should return `Ok(())` when no token is cached.
     fn delete_token(&self, alias: &str) -> Result<(), CliError>;
+    /// Returns the stored TBA (SOAP) credentials for `alias`, if any.
+    ///
+    /// # Errors
+    ///
+    /// Implementations should return an error if the store cannot be reached or read, or if an
+    /// entry exists for `alias` but cannot be parsed. They should return `Ok(None)` when no TBA
+    /// credentials are stored.
     fn get_tba(&self, alias: &str) -> Result<Option<TbaSecrets>, CliError>;
+    /// Stores the TBA (SOAP) credentials for `alias`, replacing any existing ones.
+    ///
+    /// # Errors
+    ///
+    /// Implementations should return an error if the credentials cannot be persisted, and must not
+    /// report success unless a later `get_tba` would return them.
     fn set_tba(&self, alias: &str, secrets: &TbaSecrets) -> Result<(), CliError>;
+    /// Deletes the stored TBA (SOAP) credentials for `alias`.
+    ///
+    /// # Errors
+    ///
+    /// Implementations should return an error if the store cannot be reached or existing TBA
+    /// credentials cannot be removed. They should return `Ok(())` when none are stored.
     fn delete_tba(&self, alias: &str) -> Result<(), CliError>;
 }
 
+/// [`SecretStore`] backed by the operating system's keychain (macOS Keychain, Windows Credential
+/// Manager, or the Linux secret service).
+///
+/// Every failure surfaces as [`CliError::Auth`]: the keychain being unavailable, a read or write
+/// being rejected, or an entry that does not parse. On Windows, payloads too large for one
+/// credential are split across chunked entries transparently.
 pub struct KeyringStore;
 
 const KEYRING_SERVICE: &str = "netsuite-cli";
@@ -64,13 +131,14 @@ const KEYRING_SERVICE: &str = "netsuite-cli";
 /// across `<user>#chunk<i>` entries, with the main entry holding a marker that records the
 /// chunk count. The threshold leaves headroom under the ceiling. macOS and Linux keychains
 /// have no such limit, so there they store the payload in one entry as they always have.
-#[cfg(windows)]
+///
+/// The chunking code itself is platform-independent so it compiles and is tested on every target;
+/// callers gate its use on `cfg!(windows)`.
 const MAX_ENTRY_UTF16_UNITS: usize = 1024;
 
 /// What the main entry holds when the payload is chunked. `deny_unknown_fields` plus the
 /// distinctive field name guarantee no real payload (`AccountSecrets`, `CachedToken`,
 /// `TbaSecrets` — all carry other required fields) can ever parse as a marker.
-#[cfg(windows)]
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ChunkMarker {
@@ -78,14 +146,12 @@ struct ChunkMarker {
     chunk_count: usize,
 }
 
-#[cfg(windows)]
 fn utf16_len(text: &str) -> usize {
     text.encode_utf16().count()
 }
 
 /// Splits on char boundaries, packing each chunk with as many chars as fit in `max_units`
 /// UTF-16 code units. Concatenating the chunks in order reproduces the input exactly.
-#[cfg(windows)]
 fn split_utf16_chunks(payload: &str, max_units: usize) -> Vec<String> {
     let mut chunks = Vec::new();
     let mut current = String::new();
@@ -131,20 +197,16 @@ impl KeyringStore {
     }
 
     /// Off Windows nothing ever writes a chunk marker, so the stored entry is the payload.
-    #[cfg(not(windows))]
-    fn resolve_payload(_user: &str, raw: String) -> Result<String, CliError> {
-        Ok(raw)
-    }
-
-    #[cfg(windows)]
     fn resolve_payload(user: &str, raw: String) -> Result<String, CliError> {
+        if !cfg!(windows) {
+            return Ok(raw);
+        }
         match serde_json::from_str::<ChunkMarker>(&raw) {
             Ok(marker) => Self::read_chunks(user, marker.chunk_count),
             Err(_) => Ok(raw),
         }
     }
 
-    #[cfg(windows)]
     fn read_chunks(user: &str, chunk_count: usize) -> Result<String, CliError> {
         let mut payload = String::new();
         for chunk_index in 0..chunk_count {
@@ -161,29 +223,33 @@ impl KeyringStore {
         Ok(payload)
     }
 
+    fn serialize_entry<T: Serialize>(value: &T) -> Result<String, CliError> {
+        serde_json::to_string(value).map_err(|serialize_error| {
+            CliError::Auth(format!(
+                "cannot serialize keychain entry: {serialize_error}"
+            ))
+        })
+    }
+
     fn write<T: Serialize>(user: &str, value: &T) -> Result<(), CliError> {
-        let payload = serde_json::to_string(value).expect("serializable");
+        let payload = Self::serialize_entry(value)?;
         Self::write_payload(user, &payload)
     }
 
-    /// Only Windows Credential Manager caps the blob size, so everywhere else the payload
-    /// goes into one entry — no chunk writes, and no chunk sweep probing the keychain.
-    #[cfg(not(windows))]
     fn write_payload(user: &str, payload: &str) -> Result<(), CliError> {
-        Self::write_entry(user, payload)
-    }
-
-    #[cfg(windows)]
-    fn write_payload(user: &str, payload: &str) -> Result<(), CliError> {
+        // Only Windows Credential Manager caps the blob size, so everywhere else the payload
+        // goes into one entry — no chunk writes, and no chunk sweep probing the keychain.
+        if !cfg!(windows) {
+            return Self::write_entry(user, payload);
+        }
         if utf16_len(payload) <= MAX_ENTRY_UTF16_UNITS {
             Self::write_entry(user, payload)?;
             Self::remove_chunks_from(user, 0)
         } else {
             let chunks = split_utf16_chunks(payload, MAX_ENTRY_UTF16_UNITS);
-            let marker = serde_json::to_string(&ChunkMarker {
+            let marker = Self::serialize_entry(&ChunkMarker {
                 chunk_count: chunks.len(),
-            })
-            .expect("serializable");
+            })?;
             // Chunks land before the marker so a write that dies partway leaves the main
             // entry pointing at whatever was stored before, never at missing chunks.
             for (chunk_index, chunk) in chunks.iter().enumerate() {
@@ -203,9 +269,12 @@ impl KeyringStore {
     }
 
     /// Deletes chunk entries from `first_chunk_index` up to the first missing one — the
-    /// stale tail left behind when a value shrinks or stops being chunked.
-    #[cfg(windows)]
+    /// stale tail left behind when a value shrinks or stops being chunked. Nothing off Windows
+    /// ever wrote a chunk entry, so there is none to sweep.
     fn remove_chunks_from(user: &str, first_chunk_index: usize) -> Result<(), CliError> {
+        if !cfg!(windows) {
+            return Ok(());
+        }
         let mut chunk_index = first_chunk_index;
         loop {
             let chunk_user = format!("{user}#chunk{chunk_index}");
@@ -219,12 +288,6 @@ impl KeyringStore {
                 }
             }
         }
-    }
-
-    /// Nothing off Windows ever wrote a chunk entry, so there is none to sweep.
-    #[cfg(not(windows))]
-    fn remove_chunks_from(_user: &str, _first_chunk_index: usize) -> Result<(), CliError> {
-        Ok(())
     }
 
     fn remove(user: &str) -> Result<(), CliError> {
@@ -269,68 +332,90 @@ impl SecretStore for KeyringStore {
     }
 }
 
-#[derive(Default)]
-pub struct MemoryStore {
-    entries: Mutex<HashMap<String, String>>,
+/// Test-only [`SecretStore`] implementation, shared by the unit tests across modules through the
+/// `pub(crate)` re-export below.
+#[cfg(test)]
+mod memory {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, MutexGuard};
+
+    use serde::{Deserialize, Serialize};
+
+    use super::{AccountSecrets, CachedToken, CliError, KeyringStore, SecretStore, TbaSecrets};
+
+    /// In-memory [`SecretStore`] for tests. Nothing is persisted. An operation fails only if an entry
+    /// cannot be (de)serialized.
+    #[derive(Default)]
+    pub struct MemoryStore {
+        entries: Mutex<HashMap<String, String>>,
+    }
+
+    impl MemoryStore {
+        // A poisoned lock means another thread panicked mid-operation, so panicking here too is
+        // deliberate: it surfaces that failure instead of running on possibly inconsistent state.
+        fn entries(&self) -> MutexGuard<'_, HashMap<String, String>> {
+            self.entries
+                .lock()
+                .expect("in-memory secret store lock is poisoned")
+        }
+
+        fn read<T: for<'de> Deserialize<'de>>(&self, key: &str) -> Result<Option<T>, CliError> {
+            self.entries()
+                .get(key)
+                .map(|raw| {
+                    serde_json::from_str(raw).map_err(|parse_error| {
+                        CliError::Auth(format!("corrupt in-memory entry '{key}': {parse_error}"))
+                    })
+                })
+                .transpose()
+        }
+
+        fn write<T: Serialize>(&self, key: &str, value: &T) -> Result<(), CliError> {
+            let payload = KeyringStore::serialize_entry(value)?;
+            self.entries().insert(key.into(), payload);
+            Ok(())
+        }
+    }
+
+    impl SecretStore for MemoryStore {
+        fn get(&self, alias: &str) -> Result<Option<AccountSecrets>, CliError> {
+            self.read(alias)
+        }
+        fn set(&self, alias: &str, secrets: &AccountSecrets) -> Result<(), CliError> {
+            self.write(alias, secrets)
+        }
+        fn delete(&self, alias: &str) -> Result<(), CliError> {
+            let mut entries = self.entries();
+            entries.remove(alias);
+            entries.remove(&format!("{alias}#token"));
+            entries.remove(&format!("{alias}#tba"));
+            Ok(())
+        }
+        fn get_token(&self, alias: &str) -> Result<Option<CachedToken>, CliError> {
+            self.read(&format!("{alias}#token"))
+        }
+        fn set_token(&self, alias: &str, token: &CachedToken) -> Result<(), CliError> {
+            self.write(&format!("{alias}#token"), token)
+        }
+        fn delete_token(&self, alias: &str) -> Result<(), CliError> {
+            self.entries().remove(&format!("{alias}#token"));
+            Ok(())
+        }
+        fn get_tba(&self, alias: &str) -> Result<Option<TbaSecrets>, CliError> {
+            self.read(&format!("{alias}#tba"))
+        }
+        fn set_tba(&self, alias: &str, secrets: &TbaSecrets) -> Result<(), CliError> {
+            self.write(&format!("{alias}#tba"), secrets)
+        }
+        fn delete_tba(&self, alias: &str) -> Result<(), CliError> {
+            self.entries().remove(&format!("{alias}#tba"));
+            Ok(())
+        }
+    }
 }
 
-impl MemoryStore {
-    fn read<T: for<'de> Deserialize<'de>>(&self, key: &str) -> Result<Option<T>, CliError> {
-        Ok(self
-            .entries
-            .lock()
-            .unwrap()
-            .get(key)
-            .map(|raw| serde_json::from_str(raw).expect("valid stored json")))
-    }
-
-    fn write<T: Serialize>(&self, key: &str, value: &T) -> Result<(), CliError> {
-        self.entries
-            .lock()
-            .unwrap()
-            .insert(key.into(), serde_json::to_string(value).unwrap());
-        Ok(())
-    }
-}
-
-impl SecretStore for MemoryStore {
-    fn get(&self, alias: &str) -> Result<Option<AccountSecrets>, CliError> {
-        self.read(alias)
-    }
-    fn set(&self, alias: &str, secrets: &AccountSecrets) -> Result<(), CliError> {
-        self.write(alias, secrets)
-    }
-    fn delete(&self, alias: &str) -> Result<(), CliError> {
-        let mut entries = self.entries.lock().unwrap();
-        entries.remove(alias);
-        entries.remove(&format!("{alias}#token"));
-        entries.remove(&format!("{alias}#tba"));
-        Ok(())
-    }
-    fn get_token(&self, alias: &str) -> Result<Option<CachedToken>, CliError> {
-        self.read(&format!("{alias}#token"))
-    }
-    fn set_token(&self, alias: &str, token: &CachedToken) -> Result<(), CliError> {
-        self.write(&format!("{alias}#token"), token)
-    }
-    fn delete_token(&self, alias: &str) -> Result<(), CliError> {
-        self.entries
-            .lock()
-            .unwrap()
-            .remove(&format!("{alias}#token"));
-        Ok(())
-    }
-    fn get_tba(&self, alias: &str) -> Result<Option<TbaSecrets>, CliError> {
-        self.read(&format!("{alias}#tba"))
-    }
-    fn set_tba(&self, alias: &str, secrets: &TbaSecrets) -> Result<(), CliError> {
-        self.write(&format!("{alias}#tba"), secrets)
-    }
-    fn delete_tba(&self, alias: &str) -> Result<(), CliError> {
-        self.entries.lock().unwrap().remove(&format!("{alias}#tba"));
-        Ok(())
-    }
-}
+#[cfg(test)]
+pub(crate) use memory::MemoryStore;
 
 #[cfg(test)]
 mod tests {
@@ -347,7 +432,7 @@ mod tests {
         store.set("prod", &secrets).unwrap();
         match store.get("prod").unwrap().expect("stored") {
             AccountSecrets::M2m { cert_id, .. } => assert_eq!(cert_id, "kid123"),
-            other => panic!("wrong variant: {other:?}"),
+            other @ AccountSecrets::AuthCode { .. } => panic!("wrong variant: {other:?}"),
         }
         assert!(store.get("absent").unwrap().is_none());
 
@@ -425,8 +510,8 @@ mod tests {
         assert!(store.get_tba("demo").unwrap().is_none());
     }
 
-    /// Only Windows chunks, so only Windows compiles — and runs — these.
-    #[cfg(windows)]
+    /// The chunking logic is platform-independent (only its use is gated on `cfg!(windows)`),
+    /// so these run on every target.
     mod chunking {
         use super::*;
 
@@ -507,7 +592,7 @@ mod tests {
                 AccountSecrets::AuthCode { refresh_token, .. } => {
                     assert_eq!(refresh_token.unwrap().len(), 3000);
                 }
-                other => panic!("wrong variant: {other:?}"),
+                other @ AccountSecrets::M2m { .. } => panic!("wrong variant: {other:?}"),
             }
         }
     }

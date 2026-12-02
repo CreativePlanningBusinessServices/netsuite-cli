@@ -444,6 +444,9 @@ pub async fn run_login_flow(
 }
 
 #[cfg(test)]
+mod provider_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

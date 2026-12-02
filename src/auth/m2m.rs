@@ -159,6 +159,9 @@ fn ec_algorithm_for_key(key: &EncodingKey) -> Result<Algorithm, CliError> {
 }
 
 #[cfg(test)]
+mod provider_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use base64::Engine;
