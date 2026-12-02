@@ -47,7 +47,7 @@ fn add_m2m_stores_key_in_secret_store_and_config_entry() {
             assert_eq!(cert_id, "KID");
             assert_eq!(private_key_pem, pem);
         }
-        other => panic!("wrong variant: {other:?}"),
+        other @ AccountSecrets::AuthCode { .. } => panic!("wrong variant: {other:?}"),
     }
 
     let config = Config::load(&config_path).unwrap();
@@ -118,7 +118,7 @@ fn add_m2m_on_existing_alias_overwrites_secrets_and_config() {
             assert_eq!(client_id, "CID_NEW");
             assert_eq!(cert_id, "KID_NEW");
         }
-        other => panic!("wrong variant: {other:?}"),
+        other @ AccountSecrets::AuthCode { .. } => panic!("wrong variant: {other:?}"),
     }
 }
 
@@ -347,8 +347,9 @@ impl Drop for EnvVarGuard {
 }
 
 /// NOTE: env-var cases must run in one test (or use a mutex) — process env is global, and
-/// `cargo test`'s parallel test threads would otherwise race each other's set_var/remove_var.
+/// `cargo test`'s parallel test threads would otherwise race each other's `set_var/remove_var`.
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn consumer_pair_resolution_prefers_env_then_store() {
     let store = MemoryStore::default();
 
