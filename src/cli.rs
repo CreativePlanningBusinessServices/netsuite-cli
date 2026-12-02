@@ -571,7 +571,7 @@ pub enum CertAction {
         cert_out: PathBuf,
         /// Validity in days; NetSuite's ceiling is 730 (two years)
         #[arg(long, default_value_t = 730)]
-        days: u64,
+        days: i64,
         /// Certificate subject common name (NetSuite does not validate it)
         #[arg(long = "common-name", default_value = "netsuite-cli")]
         common_name: String,
