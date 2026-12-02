@@ -50,8 +50,7 @@ pub(crate) fn read_pasted_redirect<CallbackValue>(
     let pasted_line = pasted_line.trim();
     let query = pasted_line
         .split_once('?')
-        .map(|(_, query)| query)
-        .unwrap_or(pasted_line);
+        .map_or(pasted_line, |(_, query)| query);
     parse_query(query)
 }
 
@@ -65,13 +64,12 @@ async fn accept_callback<CallbackValue>(
             .await
             .map_err(|accept_error| CliError::Network(format!("accept failed: {accept_error}")))?;
 
-        let request_head =
-            match tokio::time::timeout(CONNECTION_READ_TIMEOUT, read_request_head(&mut tcp_stream))
-                .await
-            {
-                Ok(Ok(head)) => head,
-                Ok(Err(_)) | Err(_) => continue,
-            };
+        // Timed out or failed to read: ignore this connection and keep listening.
+        let Ok(Ok(request_head)) =
+            tokio::time::timeout(CONNECTION_READ_TIMEOUT, read_request_head(&mut tcp_stream)).await
+        else {
+            continue;
+        };
         let Some(request_path) = request_line_path(&request_head) else {
             continue;
         };
@@ -81,10 +79,7 @@ async fn accept_callback<CallbackValue>(
             continue;
         }
 
-        let query = request_path
-            .split_once('?')
-            .map(|(_, query)| query)
-            .unwrap_or("");
+        let query = request_path.split_once('?').map_or("", |(_, query)| query);
         let callback_result = parse_query(query);
 
         let _ = tcp_stream
