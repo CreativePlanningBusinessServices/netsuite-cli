@@ -24,7 +24,7 @@ pub struct AccountContext {
 }
 
 pub fn context_for(alias_flag: Option<&str>) -> Result<AccountContext, CliError> {
-    let config = Config::load(&crate::config::default_config_path())?;
+    let config = Config::load(&crate::config::default_config_path()?)?;
     let env_alias = std::env::var("NETSUITE_ACCOUNT").ok();
     let store: Arc<dyn SecretStore> = Arc::new(KeyringStore);
     context_from(&config, alias_flag, env_alias.as_deref(), store)

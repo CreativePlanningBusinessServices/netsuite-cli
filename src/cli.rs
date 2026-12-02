@@ -732,7 +732,7 @@ async fn dispatch(cli: &Cli) -> Result<serde_json::Value, CliError> {
             SkillAction::Install { dir } => commands::skill::install(dir.as_deref()),
         },
         Command::Config { action } => {
-            let config_path = crate::config::default_config_path();
+            let config_path = crate::config::default_config_path()?;
             match action {
                 ConfigAction::Get { key } => config_cmd::get(&config_path, key.as_deref()),
                 ConfigAction::Set { key, value } => config_cmd::set(&config_path, key, value),
@@ -964,10 +964,10 @@ async fn dispatch_describe(
         (false, Some(record_type)) => record_type,
     };
     let context = context_for(cli.account.as_deref())?;
-    let cache_dir = crate::config::default_cache_dir()
+    let cache_dir = crate::config::default_cache_dir()?
         .join("metadata")
         .join(&context.alias);
-    let config = Config::load(&crate::config::default_config_path())?;
+    let config = Config::load(&crate::config::default_config_path()?)?;
     let cache_ttl = Duration::from_secs(config.cache_ttl_hours.unwrap_or(24) * 3600);
     describe::describe_type(
         &context.client,
@@ -1053,7 +1053,7 @@ async fn dispatch_saved_search(
             limit,
             all,
         } => {
-            let config_path = crate::config::default_config_path();
+            let config_path = crate::config::default_config_path()?;
             let config = Config::load(&config_path)?;
             let env_alias = std::env::var("NETSUITE_ACCOUNT").ok();
             let alias = config.resolve_alias(cli.account.as_deref(), env_alias.as_deref())?;
@@ -1162,7 +1162,7 @@ async fn dispatch_account(
     cli: &Cli,
     action: &AccountAction,
 ) -> Result<serde_json::Value, CliError> {
-    let config_path = crate::config::default_config_path();
+    let config_path = crate::config::default_config_path()?;
     let store: Arc<dyn SecretStore> = Arc::new(KeyringStore);
     match action {
         AccountAction::Add {

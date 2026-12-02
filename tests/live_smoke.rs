@@ -182,8 +182,10 @@ async fn saved_search_runs_over_soap_with_stored_tba_token() {
     let record_type = std::env::var("NETSUITE_LIVE_SAVED_SEARCH_TYPE")
         .expect("NETSUITE_LIVE_SAVED_SEARCH_TYPE must name the record type");
 
-    let config = netsuite_cli::config::Config::load(&netsuite_cli::config::default_config_path())
-        .expect("config loads");
+    let config = netsuite_cli::config::Config::load(
+        &netsuite_cli::config::default_config_path().expect("home directory resolves"),
+    )
+    .expect("config loads");
     let account_id = config.accounts[&alias].account_id.clone();
     let store = netsuite_cli::secrets::KeyringStore;
     let secrets = netsuite_cli::secrets::SecretStore::get_tba(&store, &alias)
@@ -220,8 +222,10 @@ async fn custom_record_saved_search_works_with_saved_search_id_alone() {
         .expect("NETSUITE_LIVE_CUSTOM_SAVED_SEARCH must name a saved search id");
     let record_type = "customrecord";
 
-    let config = netsuite_cli::config::Config::load(&netsuite_cli::config::default_config_path())
-        .expect("config loads");
+    let config = netsuite_cli::config::Config::load(
+        &netsuite_cli::config::default_config_path().expect("home directory resolves"),
+    )
+    .expect("config loads");
     let account_id = config.accounts[&alias].account_id.clone();
     let store = netsuite_cli::secrets::KeyringStore;
     let secrets = netsuite_cli::secrets::SecretStore::get_tba(&store, &alias)
