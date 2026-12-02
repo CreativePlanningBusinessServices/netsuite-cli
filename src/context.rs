@@ -23,6 +23,15 @@ pub struct AccountContext {
     pub role_id: Option<String>,
 }
 
+/// Builds the [`AccountContext`] for the selected account from the on-disk config and the OS
+/// keychain. The account is chosen as in [`Config::resolve_alias`]: `alias_flag`, then the
+/// `NETSUITE_ACCOUNT` environment variable, then the configured default.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if the config cannot be located or loaded, or no valid account is
+/// selected. Returns [`CliError::Auth`] if the account has no stored credentials, they do not
+/// match its configured flow, or the keychain fails.
 pub fn context_for(alias_flag: Option<&str>) -> Result<AccountContext, CliError> {
     let config = Config::load(&crate::config::default_config_path()?)?;
     let env_alias = std::env::var("NETSUITE_ACCOUNT").ok();
@@ -88,7 +97,7 @@ fn provider_for(
                 private_key_pem,
                 scopes: M2M_DEFAULT_SCOPES
                     .iter()
-                    .map(|scope| scope.to_string())
+                    .map(std::string::ToString::to_string)
                     .collect(),
             };
             Ok(Arc::new(M2mProvider::new(
