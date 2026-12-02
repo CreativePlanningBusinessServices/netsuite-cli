@@ -12,6 +12,7 @@ pub struct TokenPassport {
     pub signature: String,
 }
 
+#[must_use]
 pub fn xml_escape(raw: &str) -> String {
     raw.chars()
         .map(|ch| match ch {
@@ -25,6 +26,7 @@ pub fn xml_escape(raw: &str) -> String {
         .collect()
 }
 
+#[must_use]
 pub fn search_envelope(
     passport: &TokenPassport,
     page_size: u64,
@@ -42,6 +44,7 @@ pub fn search_envelope(
     envelope_with_body(passport, page_size, &body)
 }
 
+#[must_use]
 pub fn search_more_envelope(passport: &TokenPassport, search_id: &str, page_index: u64) -> String {
     let body = format!(
         "<searchMoreWithId xmlns=\"{MESSAGES_NS}\"><searchId>{}</searchId><pageIndex>{page_index}</pageIndex></searchMoreWithId>",
