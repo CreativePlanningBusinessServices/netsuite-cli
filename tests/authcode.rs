@@ -113,9 +113,9 @@ async fn provider_refreshes_and_persists_rotated_refresh_token() {
 
     match store.get("dev").unwrap().unwrap() {
         AccountSecrets::AuthCode { refresh_token, .. } => {
-            assert_eq!(refresh_token.as_deref(), Some("RT_NEW")) // rotation persisted
+            assert_eq!(refresh_token.as_deref(), Some("RT_NEW")); // rotation persisted
         }
-        other => panic!("wrong variant: {other:?}"),
+        other @ AccountSecrets::M2m { .. } => panic!("wrong variant: {other:?}"),
     }
 }
 
@@ -159,9 +159,9 @@ async fn refresh_without_rotated_token_still_succeeds_and_leaves_old_refresh_sto
     // left as-is rather than being silently cleared.
     match store.get("dev").unwrap().unwrap() {
         AccountSecrets::AuthCode { refresh_token, .. } => {
-            assert_eq!(refresh_token.as_deref(), Some("RT_OLD"))
+            assert_eq!(refresh_token.as_deref(), Some("RT_OLD"));
         }
-        other => panic!("wrong variant: {other:?}"),
+        other @ AccountSecrets::M2m { .. } => panic!("wrong variant: {other:?}"),
     }
 }
 
