@@ -102,6 +102,12 @@ impl TokenProvider for M2mProvider {
     }
 }
 
+/// Builds the signed JWT client assertion for the M2M token request.
+///
+/// # Errors
+///
+/// Returns [`CliError::Auth`] if the configured private key is not a valid RSA or EC PEM (or is an
+/// EC curve the JWT library does not support), or if signing the assertion fails.
 pub fn build_assertion(config: &M2mConfig, now_epoch: u64) -> Result<String, CliError> {
     let (encoding_key, algorithm) = encoding_key_for_pem(&config.private_key_pem)?;
     let mut header = Header::new(algorithm);
