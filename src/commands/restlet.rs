@@ -3,6 +3,12 @@ use serde_json::Value;
 use crate::client::NsClient;
 use crate::error::CliError;
 
+/// Calls the RESTlet identified by `script` and `deploy`, passing `params` as extra query
+/// parameters, and returns its JSON response.
+///
+/// # Errors
+///
+/// Returns any error from the request (see [`NsClient::request`]).
 pub async fn call(
     client: &NsClient,
     restlet_base: &str,
