@@ -328,14 +328,20 @@ struct EnvVarGuard {
 }
 
 impl EnvVarGuard {
+    #[allow(unsafe_code)]
     fn set(name: &'static str, value: &str) -> Self {
+        // SAFETY: these TBA consumer env vars are only read or written by
+        // `consumer_pair_resolution_prefers_env_then_store`, so no concurrent test thread accesses
+        // them while they are being modified.
         unsafe { std::env::set_var(name, value) };
         EnvVarGuard { name }
     }
 }
 
 impl Drop for EnvVarGuard {
+    #[allow(unsafe_code)]
     fn drop(&mut self) {
+        // SAFETY: same invariant as `set`: no other thread accesses this env var concurrently.
         unsafe { std::env::remove_var(self.name) };
     }
 }
