@@ -23,7 +23,7 @@ pub struct NsResponse {
 }
 
 impl NsClient {
-    pub fn new(http: reqwest::Client, base: String, tokens: Arc<dyn TokenProvider>) -> NsClient {
+    pub fn new(http: reqwest::Client, base: &str, tokens: Arc<dyn TokenProvider>) -> NsClient {
         NsClient {
             http,
             base: base.trim_end_matches('/').to_string(),
@@ -31,10 +31,23 @@ impl NsClient {
         }
     }
 
+    #[must_use]
     pub fn base(&self) -> &str {
         &self.base
     }
 
+    /// Sends an authenticated request and returns the response.
+    ///
+    /// `path` is joined to the client's base URL unless it is already an absolute `http(s)` URL.
+    /// A 401 invalidates the cached token and retries once with a fresh one. A 429 or 5xx response
+    /// is retried with backoff, honoring `Retry-After`, up to a fixed number of attempts.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from the token provider when it cannot supply an access token (usually
+    /// [`CliError::Auth`]). Returns [`CliError::Network`] if the request cannot be sent or the
+    /// response body cannot be read, and [`CliError::Api`] for a non-success status that remains
+    /// after retries.
     pub async fn request(
         &self,
         method: reqwest::Method,
@@ -79,11 +92,10 @@ impl NsClient {
                 continue;
             }
             if (status.as_u16() == 429 || status.is_server_error()) && attempt < MAX_ATTEMPTS {
-                let delay = retry_after_seconds(&response)
-                    .map(Duration::from_secs)
-                    .unwrap_or_else(|| {
-                        Duration::from_millis(BASE_BACKOFF_MILLIS * 2u64.pow(attempt - 1))
-                    });
+                let delay = retry_after_seconds(&response).map_or_else(
+                    || Duration::from_millis(BASE_BACKOFF_MILLIS * 2u64.pow(attempt - 1)),
+                    Duration::from_secs,
+                );
                 tokio::time::sleep(delay).await;
                 continue;
             }

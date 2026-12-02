@@ -44,7 +44,7 @@ fn context_from(
     let provider = provider_for(&alias, entry.account_id.as_str(), entry.flow, store)?;
     let client = NsClient::new(
         reqwest::Client::new(),
-        account::rest_base(&entry.account_id),
+        &account::rest_base(&entry.account_id),
         provider,
     );
     Ok(AccountContext {

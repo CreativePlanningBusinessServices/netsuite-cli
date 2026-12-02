@@ -31,7 +31,7 @@ fn client(server: &MockServer) -> NsClient {
 }
 
 fn client_with_tokens(server: &MockServer, tokens: Arc<FakeTokens>) -> NsClient {
-    NsClient::new(reqwest::Client::new(), server.uri(), tokens)
+    NsClient::new(reqwest::Client::new(), &server.uri(), tokens)
 }
 
 #[tokio::test]
