@@ -50,7 +50,7 @@ pub async fn run_tba_flow(
     )
     .await?;
     let state = generate_tba_state();
-    let authorize = tba_authorize_url(app_base, &request_token.token, &state);
+    let authorize = tba_authorize_url(app_base, &request_token.token, &state)?;
     eprintln!(
         "Open this URL to authorize SOAP access (or it will open automatically):\n{authorize}"
     );
@@ -188,13 +188,25 @@ async fn signed_form_post(
         .collect())
 }
 
-#[must_use]
-pub fn tba_authorize_url(app_base: &str, request_token: &str, state: &str) -> String {
-    let query = url::form_urlencoded::Serializer::new(String::new())
+/// Builds NetSuite's TBA authorize-token URL under `app_base`.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if `app_base` does not form a valid URL (for example, an account id
+/// containing a space).
+pub fn tba_authorize_url(
+    app_base: &str,
+    request_token: &str,
+    state: &str,
+) -> Result<String, CliError> {
+    let mut url = url::Url::parse(&format!("{app_base}/app/login/secure/authorizetoken.nl"))
+        .map_err(|parse_error| {
+            CliError::Usage(format!("invalid NetSuite URL {app_base}: {parse_error}"))
+        })?;
+    url.query_pairs_mut()
         .append_pair("oauth_token", request_token)
-        .append_pair("state", state)
-        .finish();
-    format!("{app_base}/app/login/secure/authorizetoken.nl?{query}")
+        .append_pair("state", state);
+    Ok(url.to_string())
 }
 
 /// Validates NetSuite's TBA redirect query and returns its `oauth_verifier`.

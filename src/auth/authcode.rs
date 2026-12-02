@@ -43,7 +43,12 @@ fn challenge_for_verifier(verifier: &str) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
 }
 
-#[must_use]
+/// Builds NetSuite's OAuth 2.0 authorize URL under `app_base`.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if `app_base` does not form a valid URL (for example, an account id
+/// containing a space).
 pub fn authorize_url(
     app_base: &str,
     client_id: &str,
@@ -51,17 +56,20 @@ pub fn authorize_url(
     scopes: &[&str],
     state: &str,
     challenge: &str,
-) -> String {
-    let query = url::form_urlencoded::Serializer::new(String::new())
+) -> Result<String, CliError> {
+    let mut url = url::Url::parse(&format!("{app_base}/app/login/oauth2/authorize.nl"))
+        .map_err(|parse_error| {
+            CliError::Usage(format!("invalid NetSuite URL {app_base}: {parse_error}"))
+        })?;
+    url.query_pairs_mut()
         .append_pair("response_type", "code")
         .append_pair("client_id", client_id)
         .append_pair("redirect_uri", redirect_uri)
         .append_pair("scope", &scopes.join(" "))
         .append_pair("state", state)
         .append_pair("code_challenge", challenge)
-        .append_pair("code_challenge_method", "S256")
-        .finish();
-    format!("{app_base}/app/login/oauth2/authorize.nl?{query}")
+        .append_pair("code_challenge_method", "S256");
+    Ok(url.to_string())
 }
 
 /// What NetSuite's authorization callback carries besides the code: the internal IDs of the
@@ -410,7 +418,7 @@ pub async fn run_login_flow(
         &scopes,
         &state,
         &pkce.challenge,
-    );
+    )?;
 
     eprintln!("Open this URL to log in (or it will open automatically):\n{url}");
     let _ = webbrowser::open(&url);
@@ -470,6 +478,20 @@ mod tests {
     }
 
     #[test]
+    fn authorize_url_rejects_malformed_base() {
+        let error = authorize_url(
+            "https://1234 567.app.netsuite.com",
+            "cid",
+            "http://localhost:8899/callback",
+            &["restlets"],
+            "STATE",
+            "CHALLENGE",
+        )
+        .unwrap_err();
+        assert!(matches!(error, CliError::Usage(_)), "got: {error:?}");
+    }
+
+    #[test]
     fn authorize_url_contains_all_required_params() {
         let url = authorize_url(
             "https://123456-sb1.app.netsuite.com",
@@ -478,7 +500,8 @@ mod tests {
             &["rest_webservices", "restlets"],
             "STATESTATESTATESTATE22",
             "CHALLENGE",
-        );
+        )
+        .unwrap();
         assert!(
             url.starts_with("https://123456-sb1.app.netsuite.com/app/login/oauth2/authorize.nl?")
         );
