@@ -57,10 +57,9 @@ pub fn authorize_url(
     state: &str,
     challenge: &str,
 ) -> Result<String, CliError> {
-    let mut url = url::Url::parse(&format!("{app_base}/app/login/oauth2/authorize.nl"))
-        .map_err(|parse_error| {
-            CliError::Usage(format!("invalid NetSuite URL {app_base}: {parse_error}"))
-        })?;
+    let mut url = url::Url::parse(&format!("{app_base}/app/login/oauth2/authorize.nl")).map_err(
+        |parse_error| CliError::Usage(format!("invalid NetSuite URL {app_base}: {parse_error}")),
+    )?;
     url.query_pairs_mut()
         .append_pair("response_type", "code")
         .append_pair("client_id", client_id)
