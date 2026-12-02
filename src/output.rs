@@ -2,13 +2,11 @@ use crate::error::CliError;
 use serde_json::Value;
 
 pub fn print_json(value: &Value, pretty: bool) {
+    // `Value`'s `Display` impl is infallible: `{}` is compact JSON, `{:#}` is pretty-printed.
     if pretty {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(value).expect("serializable")
-        );
+        println!("{value:#}");
     } else {
-        println!("{}", serde_json::to_string(value).expect("serializable"));
+        println!("{value}");
     }
 }
 
