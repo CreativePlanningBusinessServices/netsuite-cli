@@ -19,6 +19,14 @@ pub struct SoapSearchResult {
     pub rows: Vec<Value>,
 }
 
+/// Parses a SOAP `search` or `searchMoreWithId` response body into a [`SoapSearchResult`].
+///
+/// # Errors
+///
+/// Returns [`CliError::Auth`] if the body is a fault mentioning credentials or login, or an
+/// unsuccessful search status with an `INVALID_LOGIN` or `INSUFFICIENT_PERMISSION` code. Returns
+/// [`CliError::Api`] for any other fault or unsuccessful status, a body that is not parseable XML,
+/// or a response with no `searchResult`.
 pub fn parse_search_response(xml: &str) -> Result<SoapSearchResult, CliError> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
