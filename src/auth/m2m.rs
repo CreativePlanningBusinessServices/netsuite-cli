@@ -1,7 +1,7 @@
+use crate::auth::now_epoch;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use serde_json::json;
@@ -41,10 +41,7 @@ impl M2mProvider {
     }
 
     async fn fetch_fresh_token(&self) -> Result<String, CliError> {
-        let now_epoch = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now_epoch = now_epoch();
         let assertion = build_assertion(&self.config, now_epoch)?;
         let response = self
             .http
@@ -90,10 +87,7 @@ impl TokenProvider for M2mProvider {
         &'life self,
     ) -> Pin<Box<dyn Future<Output = Result<String, CliError>> + Send + 'life>> {
         Box::pin(async move {
-            let now_epoch = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs();
+            let now_epoch = now_epoch();
             if let Some(cached) = self.store.get_token(&self.alias)?
                 && cached.is_valid_at(now_epoch)
             {
@@ -108,6 +102,12 @@ impl TokenProvider for M2mProvider {
     }
 }
 
+/// Builds the signed JWT client assertion for the M2M token request.
+///
+/// # Errors
+///
+/// Returns [`CliError::Auth`] if the configured private key is not a valid RSA or EC PEM (or is an
+/// EC curve the JWT library does not support), or if signing the assertion fails.
 pub fn build_assertion(config: &M2mConfig, now_epoch: u64) -> Result<String, CliError> {
     let (encoding_key, algorithm) = encoding_key_for_pem(&config.private_key_pem)?;
     let mut header = Header::new(algorithm);
@@ -157,6 +157,9 @@ fn ec_algorithm_for_key(key: &EncodingKey) -> Result<Algorithm, CliError> {
             .into(),
     ))
 }
+
+#[cfg(test)]
+mod provider_tests;
 
 #[cfg(test)]
 mod tests {

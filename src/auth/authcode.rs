@@ -1,7 +1,7 @@
+use crate::auth::now_epoch;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use rand::Rng;
@@ -17,6 +17,7 @@ pub struct Pkce {
     pub challenge: String,
 }
 
+#[must_use]
 pub fn generate_pkce() -> Pkce {
     let verifier = random_token(64);
     Pkce {
@@ -25,6 +26,7 @@ pub fn generate_pkce() -> Pkce {
     }
 }
 
+#[must_use]
 pub fn generate_state() -> String {
     random_token(32)
 }
@@ -41,16 +43,23 @@ fn challenge_for_verifier(verifier: &str) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
 }
 
+/// Builds NetSuite's OAuth 2.0 authorize URL under `app_base`.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if `app_base` does not form a valid URL (for example, an account id
+/// containing a space).
 pub fn authorize_url(
     app_base: &str,
     client_id: &str,
     redirect_uri: &str,
-    scopes: &[String],
+    scopes: &[&str],
     state: &str,
     challenge: &str,
-) -> String {
-    let mut url =
-        url::Url::parse(&format!("{app_base}/app/login/oauth2/authorize.nl")).expect("valid base");
+) -> Result<String, CliError> {
+    let mut url = url::Url::parse(&format!("{app_base}/app/login/oauth2/authorize.nl")).map_err(
+        |parse_error| CliError::Usage(format!("invalid NetSuite URL {app_base}: {parse_error}")),
+    )?;
     url.query_pairs_mut()
         .append_pair("response_type", "code")
         .append_pair("client_id", client_id)
@@ -59,7 +68,7 @@ pub fn authorize_url(
         .append_pair("state", state)
         .append_pair("code_challenge", challenge)
         .append_pair("code_challenge_method", "S256");
-    url.to_string()
+    Ok(url.to_string())
 }
 
 /// What NetSuite's authorization callback carries besides the code: the internal IDs of the
@@ -77,6 +86,12 @@ pub struct AuthCodeGrant {
     pub company: Option<String>,
 }
 
+/// Parses the query string of NetSuite's OAuth redirect into an [`AuthCodeGrant`].
+///
+/// # Errors
+///
+/// Returns [`CliError::Auth`] if the callback carries an `error` parameter, if its `state` does
+/// not match `expected_state`, or if it has no authorization `code`.
 pub fn parse_callback_query(query: &str, expected_state: &str) -> Result<AuthCodeGrant, CliError> {
     let pairs: Vec<(String, String)> = url::form_urlencoded::parse(query.as_bytes())
         .map(|(key, value)| (key.into_owned(), value.into_owned()))
@@ -107,6 +122,13 @@ pub fn parse_callback_query(query: &str, expected_state: &str) -> Result<AuthCod
     })
 }
 
+/// Exchanges an authorization code (plus its PKCE verifier) for tokens at `token_url`.
+///
+/// # Errors
+///
+/// Returns [`CliError::Network`] if the request cannot be sent or the response body cannot be
+/// read, and [`CliError::Auth`] if the token endpoint returns a non-success status or a body that
+/// is not a valid token response.
 pub async fn exchange_code(
     http: &reqwest::Client,
     token_url: &str,
@@ -129,6 +151,13 @@ pub async fn exchange_code(
     .await
 }
 
+/// Exchanges a refresh token for a new access token at `token_url`.
+///
+/// # Errors
+///
+/// Returns [`CliError::Network`] if the request cannot be sent or the response body cannot be
+/// read, and [`CliError::Auth`] if the token endpoint returns a non-success status (for example an
+/// expired or revoked refresh token) or a body that is not a valid token response.
 pub async fn refresh(
     http: &reqwest::Client,
     token_url: &str,
@@ -257,10 +286,7 @@ impl AuthCodeProvider {
                 );
             }
         }
-        let now_epoch = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now_epoch = now_epoch();
         self.store.set_token(
             &self.alias,
             &CachedToken {
@@ -277,10 +303,7 @@ impl TokenProvider for AuthCodeProvider {
         &'life self,
     ) -> Pin<Box<dyn Future<Output = Result<String, CliError>> + Send + 'life>> {
         Box::pin(async move {
-            let now_epoch = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs();
+            let now_epoch = now_epoch();
             if let Some(cached) = self.store.get_token(&self.alias)?
                 && cached.is_valid_at(now_epoch)
             {
@@ -299,6 +322,11 @@ impl TokenProvider for AuthCodeProvider {
 /// used as-is); otherwise the callback's `company` parameter (present when authorizing via
 /// system.netsuite.com) is required and validated — without it, or with a value that doesn't look
 /// like a NetSuite account id, the CLI cannot know which account issued the grant.
+///
+/// # Errors
+///
+/// Returns [`CliError::Auth`] if no `pinned` id was given and `company` is missing or does not
+/// look like a NetSuite account id.
 pub fn resolved_account_id(
     pinned: Option<&str>,
     company: Option<&str>,
@@ -360,6 +388,13 @@ pub struct LoginOutcome {
 /// With `account_id: None` the authorize URL goes to system.netsuite.com, NetSuite shows its
 /// own account/role chooser during login, and the chosen account arrives in the callback's
 /// `company` parameter — which is why the token URL can only be built after the callback.
+///
+/// # Errors
+///
+/// Returns [`CliError::Network`] if the loopback listener cannot bind or accept a connection, and
+/// [`CliError::Auth`] if the pasted URL cannot be read, the callback is denied, has a mismatched
+/// `state` or no code, or reports no usable account id (see [`resolved_account_id`]). Errors from
+/// the token exchange are those of [`exchange_code`].
 pub async fn run_login_flow(
     http: &reqwest::Client,
     account_id: Option<&str>,
@@ -370,10 +405,7 @@ pub async fn run_login_flow(
     let pkce = generate_pkce();
     let state = generate_state();
     let redirect_uri = format!("http://localhost:{port}/callback");
-    let scopes: Vec<String> = ["restlets", "rest_webservices", "suite_analytics"]
-        .iter()
-        .map(|scope| scope.to_string())
-        .collect();
+    let scopes = ["restlets", "rest_webservices", "suite_analytics"];
     let app_base = match account_id {
         Some(pinned) => crate::account::app_base(pinned),
         None => "https://system.netsuite.com".to_string(),
@@ -385,7 +417,7 @@ pub async fn run_login_flow(
         &scopes,
         &state,
         &pkce.challenge,
-    );
+    )?;
 
     eprintln!("Open this URL to log in (or it will open automatically):\n{url}");
     let _ = webbrowser::open(&url);
@@ -419,6 +451,9 @@ pub async fn run_login_flow(
 }
 
 #[cfg(test)]
+mod provider_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -442,15 +477,30 @@ mod tests {
     }
 
     #[test]
+    fn authorize_url_rejects_malformed_base() {
+        let error = authorize_url(
+            "https://1234 567.app.netsuite.com",
+            "cid",
+            "http://localhost:8899/callback",
+            &["restlets"],
+            "STATE",
+            "CHALLENGE",
+        )
+        .unwrap_err();
+        assert!(matches!(error, CliError::Usage(_)), "got: {error:?}");
+    }
+
+    #[test]
     fn authorize_url_contains_all_required_params() {
         let url = authorize_url(
             "https://123456-sb1.app.netsuite.com",
             "cid",
             "http://localhost:8899/callback",
-            &["rest_webservices".into(), "restlets".into()],
+            &["rest_webservices", "restlets"],
             "STATESTATESTATESTATE22",
             "CHALLENGE",
-        );
+        )
+        .unwrap();
         assert!(
             url.starts_with("https://123456-sb1.app.netsuite.com/app/login/oauth2/authorize.nl?")
         );

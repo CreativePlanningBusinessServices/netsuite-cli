@@ -1,0 +1,4 @@
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+doc-valid-idents = ["NetSuite", "SuiteQL", "SuiteScript", "RESTlet", "RESTlets", "SearchAdvanced", "NETSUITE_LIVE_ALIAS", "live_smoke", "NETSUITE_ACCOUNT", "SuiteTalk", "customsearch_example", "CLAUDE_CONFIG_DIR", "ARG_MAX", "START_WITH", "CONTAIN", "NETSUITE_CLI_BUILTIN_CLIENT_ID", "CRED_MAX_CREDENTIAL_BLOB_SIZE", ".."]

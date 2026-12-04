@@ -152,7 +152,8 @@ fn authorize_url_and_state_meet_netsuite_rules() {
         "https://1234567-sb1.app.netsuite.com",
         "req token",
         "STATE123",
-    );
+    )
+    .unwrap();
     assert!(
         url.starts_with("https://1234567-sb1.app.netsuite.com/app/login/secure/authorizetoken.nl?")
     );

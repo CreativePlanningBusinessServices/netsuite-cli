@@ -8,6 +8,12 @@ const CREATE_FORM_ACCEPT: &str = "application/vnd.oracle.resource+json; type=cre
 const EDIT_FORM_ACCEPT: &str = "application/vnd.oracle.resource+json; type=edit-form";
 const SELECT_OPTIONS_ACCEPT: &str = "application/vnd.oracle.resource+json; type=select-options";
 
+/// Fetches record `record_id` of `record_type`, optionally narrowed to `sub_path` (a sublist or
+/// sub-resource under the record).
+///
+/// # Errors
+///
+/// Returns any error from the request (see [`NsClient::request`]).
 pub async fn get(
     client: &NsClient,
     record_type: &str,
@@ -34,6 +40,13 @@ pub async fn get(
 /// NetSuite's documented maximum page count for a single listing traversal.
 const MAX_PAGES: u32 = 1000;
 
+/// Lists records of `record_type`. With `fetch_all` it follows pagination, up to NetSuite's page
+/// cap, and merges the pages; otherwise it returns the single page at `offset`.
+///
+/// # Errors
+///
+/// Returns any error from a page request (see [`NsClient::request`]). With `fetch_all`, an error
+/// on any page fails the whole call.
 pub async fn list(
     client: &NsClient,
     record_type: &str,
@@ -68,7 +81,7 @@ pub async fn list(
             return Ok(page);
         }
         pages_fetched += 1;
-        let page_item_count = page["items"].as_array().map(Vec::len).unwrap_or(0);
+        let page_item_count = page["items"].as_array().map_or(0, Vec::len);
         merged_items.extend(page["items"].as_array().cloned().unwrap_or_default());
 
         let total = page["totalResults"].clone();
@@ -94,6 +107,12 @@ pub async fn list(
     }
 }
 
+/// Creates a record of `record_type` from `body` and returns its id and location.
+///
+/// # Errors
+///
+/// Returns any error from the request (see [`NsClient::request`]), and [`CliError::Api`] if the
+/// request succeeds but the response has no `Location` header, since the new id is then unknown.
 pub async fn create(
     client: &NsClient,
     record_type: &str,
@@ -116,6 +135,11 @@ pub async fn create(
     created_record_result(response, "create")
 }
 
+/// Updates record `record_id` of `record_type` with the fields in `body`.
+///
+/// # Errors
+///
+/// Returns any error from the request (see [`NsClient::request`]).
 pub async fn update(
     client: &NsClient,
     record_type: &str,
@@ -139,6 +163,11 @@ pub async fn update(
     Ok(json!({"updated": true, "id": record_id}))
 }
 
+/// Creates or replaces the record of `record_type` identified by `external_id`.
+///
+/// # Errors
+///
+/// Returns any error from the request (see [`NsClient::request`]).
 pub async fn upsert(
     client: &NsClient,
     record_type: &str,
@@ -157,6 +186,11 @@ pub async fn upsert(
     Ok(json!({"upserted": true, "externalId": external_id}))
 }
 
+/// Deletes record `record_id` of `record_type`.
+///
+/// # Errors
+///
+/// Returns any error from the request (see [`NsClient::request`]).
 pub async fn delete(
     client: &NsClient,
     record_type: &str,
@@ -174,6 +208,11 @@ pub async fn delete(
     Ok(json!({"deleted": true, "id": record_id}))
 }
 
+/// Previews the create form for `record_type` without creating a record.
+///
+/// # Errors
+///
+/// Returns any error from the request (see [`NsClient::request`]).
 pub async fn create_form(
     client: &NsClient,
     record_type: &str,
@@ -195,6 +234,11 @@ pub async fn create_form(
     Ok(response.body.unwrap_or(Value::Null))
 }
 
+/// Previews the edit form for record `record_id` without saving changes.
+///
+/// # Errors
+///
+/// Returns any error from the request (see [`NsClient::request`]).
 pub async fn edit_form(
     client: &NsClient,
     record_type: &str,
@@ -246,6 +290,14 @@ fn created_record_result(response: NsResponse, operation: &str) -> Result<Value,
     Ok(json!({"id": new_id, "location": location}))
 }
 
+/// Transforms a source record into a `target_type` record. With `form` it previews the transform
+/// instead of creating the record.
+///
+/// # Errors
+///
+/// Returns any error from the request (see [`NsClient::request`]). Without `form`, also returns
+/// [`CliError::Api`] if the request succeeds but the response has no `Location` header, since the
+/// new id is then unknown.
 #[allow(clippy::too_many_arguments)]
 pub async fn transform(
     client: &NsClient,
@@ -279,6 +331,12 @@ pub async fn transform(
     created_record_result(response, "transform")
 }
 
+/// Attaches the record `attach_type`/`attach_id` to record `record_id` of `record_type`,
+/// optionally with a `role`.
+///
+/// # Errors
+///
+/// Returns any error from the request (see [`NsClient::request`]).
 pub async fn attach(
     client: &NsClient,
     record_type: &str,
@@ -308,6 +366,11 @@ pub async fn attach(
     }))
 }
 
+/// Detaches the record `detach_type`/`detach_id` from record `record_id` of `record_type`.
+///
+/// # Errors
+///
+/// Returns any error from the request (see [`NsClient::request`]).
 pub async fn detach(
     client: &NsClient,
     record_type: &str,
@@ -332,6 +395,12 @@ pub async fn detach(
     }))
 }
 
+/// Fetches the select options for `fields`, against an existing record when `record_id` is given
+/// or a new record of `record_type` otherwise.
+///
+/// # Errors
+///
+/// Returns any error from the request (see [`NsClient::request`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn select_options(
     client: &NsClient,

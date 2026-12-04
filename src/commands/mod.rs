@@ -18,6 +18,12 @@ use serde_json::Value;
 
 use crate::error::CliError;
 
+/// Reads a `--data` argument as JSON: `-` reads stdin, `@path` reads a file, and anything else is
+/// parsed as inline JSON.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if stdin or the file cannot be read, or the text is not valid JSON.
 pub fn read_data_arg(raw: &str) -> Result<Value, CliError> {
     let text = if raw == "-" {
         let mut buffer = String::new();
@@ -36,6 +42,10 @@ pub fn read_data_arg(raw: &str) -> Result<Value, CliError> {
 }
 
 /// Parses repeated `--param`/`--query key=value` flags; used by the restlet and raw commands.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] naming `flag_name` if any pair has no `=`.
 pub fn parse_key_value_pairs(
     pairs: &[String],
     flag_name: &str,
@@ -54,6 +64,10 @@ pub fn parse_key_value_pairs(
 }
 
 /// Parses repeated `--header 'Name: value'` flags for the raw command.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if any pair has no `:`.
 pub fn parse_header_pairs(pairs: &[String]) -> Result<Vec<(String, String)>, CliError> {
     pairs
         .iter()

@@ -3,6 +3,12 @@ use serde_json::{Value, json};
 use crate::client::NsClient;
 use crate::error::CliError;
 
+/// Sends an arbitrary REST request and returns its JSON body, or the status and `Location` header
+/// when the response has no JSON body.
+///
+/// # Errors
+///
+/// Returns any error from the request (see [`NsClient::request`]).
 pub async fn run(
     client: &NsClient,
     http_method: reqwest::Method,

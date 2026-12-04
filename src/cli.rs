@@ -6,6 +6,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 
 use crate::builtin;
+use crate::client::NsClient;
 use crate::commands::describe::MetadataFormat;
 use crate::commands::{
     self, account, cert, config_cmd, describe, job, raw, record, restlet, suiteql, system, update,
@@ -295,6 +296,17 @@ pub enum JobAction {
 
 #[derive(Subcommand)]
 pub enum RecordAction {
+    #[command(flatten)]
+    Crud(RecordCrudAction),
+    #[command(flatten)]
+    Link(RecordLinkAction),
+    #[command(flatten)]
+    Preview(RecordPreviewAction),
+}
+
+/// Read and write a single record or a listing of records.
+#[derive(Subcommand)]
+pub enum RecordCrudAction {
     #[command(
         after_help = "Examples:\n  netsuite-cli record get customer 1234 --fields companyName,email\n  netsuite-cli record get customer 1234 --sub addressbook/24/addressbookaddress"
     )]
@@ -357,6 +369,11 @@ pub enum RecordAction {
     },
     #[command(after_help = "Example: netsuite-cli record delete customer 1234")]
     Delete { record_type: String, id: String },
+}
+
+/// Operations that relate records to each other.
+#[derive(Subcommand)]
+pub enum RecordLinkAction {
     /// Attach a record (e.g. a contact or file) to another record
     #[command(
         after_help = "Examples:\n  netsuite-cli record attach customer 660 contact 106 --role -5\n  netsuite-cli record attach opportunity 379 file 398\n\nThe first pair is the record being attached TO; the second pair is what gets attached."
@@ -399,6 +416,11 @@ pub enum RecordAction {
         #[arg(long, requires = "form")]
         expand_sub_resources: bool,
     },
+}
+
+/// Previews and option lookups that never modify a record.
+#[derive(Subcommand)]
+pub enum RecordPreviewAction {
     /// Preview a new record's defaulted fields without creating it
     #[command(
         after_help = "Example: netsuite-cli record create-form salesOrder --data '{\"entity\":{\"id\":107}}'"
@@ -517,7 +539,7 @@ pub enum AccountAction {
     },
     /// List configured account aliases (never prints secrets)
     List,
-    /// Change which alias is used when --account/$NETSUITE_ACCOUNT is not given
+    /// Change which alias is used when --account or $NETSUITE_ACCOUNT is not given
     SetDefault { alias: String },
     /// Remove an account alias and its stored secrets
     Remove { alias: String },
@@ -571,7 +593,7 @@ pub enum CertAction {
         cert_out: PathBuf,
         /// Validity in days; NetSuite's ceiling is 730 (two years)
         #[arg(long, default_value_t = 730)]
-        days: u64,
+        days: i64,
         /// Certificate subject common name (NetSuite does not validate it)
         #[arg(long = "common-name", default_value = "netsuite-cli")]
         common_name: String,
@@ -619,7 +641,7 @@ pub enum CertAction {
     },
 }
 
-pub async fn cli_main() -> i32 {
+pub async fn cli_main() -> u8 {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(clap_error) => return handle_clap_error(&clap_error),
@@ -631,7 +653,7 @@ pub async fn cli_main() -> i32 {
         }
         Err(error) => {
             output::print_error(&error);
-            error.exit_code() as i32
+            error.exit_code()
         }
     }
 }
@@ -641,7 +663,7 @@ pub async fn cli_main() -> i32 {
 /// exit 0, matching what every other CLI does); every other parse failure (bad flag, missing
 /// required arg, invalid enum value, etc.) is folded into the same `CliError::Usage` envelope
 /// every other invocation error goes through, so an agent never has to special-case clap's output.
-fn handle_clap_error(clap_error: &clap::Error) -> i32 {
+fn handle_clap_error(clap_error: &clap::Error) -> u8 {
     use clap::error::ErrorKind;
     match clap_error.kind() {
         ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => {
@@ -651,7 +673,7 @@ fn handle_clap_error(clap_error: &clap::Error) -> i32 {
         _ => {
             let usage_error = CliError::Usage(clap_error.render().to_string().trim().to_string());
             output::print_error(&usage_error);
-            usage_error.exit_code() as i32
+            usage_error.exit_code()
         }
     }
 }
@@ -659,190 +681,7 @@ fn handle_clap_error(clap_error: &clap::Error) -> i32 {
 async fn dispatch(cli: &Cli) -> Result<serde_json::Value, CliError> {
     match &cli.command {
         Command::Account { action } => dispatch_account(cli, action).await,
-        Command::Record { action } => {
-            let context = context_for(cli.account.as_deref())?;
-            match action {
-                RecordAction::Get {
-                    record_type,
-                    id,
-                    fields,
-                    expand_sub_resources,
-                    sub,
-                } => {
-                    record::get(
-                        &context.client,
-                        record_type,
-                        id,
-                        fields.clone(),
-                        *expand_sub_resources,
-                        sub.clone(),
-                    )
-                    .await
-                }
-                RecordAction::List {
-                    record_type,
-                    q,
-                    limit,
-                    offset,
-                    all,
-                } => {
-                    record::list(
-                        &context.client,
-                        record_type,
-                        q.clone(),
-                        *limit,
-                        *offset,
-                        *all,
-                    )
-                    .await
-                }
-                RecordAction::Create {
-                    record_type,
-                    data,
-                    replace,
-                } => {
-                    record::create(
-                        &context.client,
-                        record_type,
-                        commands::read_data_arg(data)?,
-                        replace.clone(),
-                    )
-                    .await
-                }
-                RecordAction::Update {
-                    record_type,
-                    id,
-                    data,
-                    replace,
-                } => {
-                    record::update(
-                        &context.client,
-                        record_type,
-                        id,
-                        commands::read_data_arg(data)?,
-                        replace.clone(),
-                    )
-                    .await
-                }
-                RecordAction::Upsert {
-                    record_type,
-                    external_id,
-                    data,
-                } => {
-                    record::upsert(
-                        &context.client,
-                        record_type,
-                        external_id,
-                        commands::read_data_arg(data)?,
-                    )
-                    .await
-                }
-                RecordAction::Delete { record_type, id } => {
-                    record::delete(&context.client, record_type, id).await
-                }
-                RecordAction::Attach {
-                    record_type,
-                    id,
-                    attach_type,
-                    attach_id,
-                    role,
-                } => {
-                    record::attach(
-                        &context.client,
-                        record_type,
-                        id,
-                        attach_type,
-                        attach_id,
-                        role.clone(),
-                    )
-                    .await
-                }
-                RecordAction::Detach {
-                    record_type,
-                    id,
-                    detach_type,
-                    detach_id,
-                } => record::detach(&context.client, record_type, id, detach_type, detach_id).await,
-                RecordAction::Transform {
-                    source_type,
-                    source_id,
-                    target_type,
-                    data,
-                    form,
-                    fields,
-                    expand_sub_resources,
-                } => {
-                    let body = data.as_deref().map(commands::read_data_arg).transpose()?;
-                    record::transform(
-                        &context.client,
-                        source_type,
-                        source_id,
-                        target_type,
-                        body,
-                        *form,
-                        fields.clone(),
-                        *expand_sub_resources,
-                    )
-                    .await
-                }
-                RecordAction::CreateForm {
-                    record_type,
-                    data,
-                    fields,
-                    expand_sub_resources,
-                } => {
-                    let body = data.as_deref().map(commands::read_data_arg).transpose()?;
-                    record::create_form(
-                        &context.client,
-                        record_type,
-                        body,
-                        fields.clone(),
-                        *expand_sub_resources,
-                    )
-                    .await
-                }
-                RecordAction::EditForm {
-                    record_type,
-                    id,
-                    data,
-                    fields,
-                    expand_sub_resources,
-                } => {
-                    let body = data.as_deref().map(commands::read_data_arg).transpose()?;
-                    record::edit_form(
-                        &context.client,
-                        record_type,
-                        id,
-                        body,
-                        fields.clone(),
-                        *expand_sub_resources,
-                    )
-                    .await
-                }
-                RecordAction::SelectOptions {
-                    record_type,
-                    id,
-                    fields,
-                    q,
-                    limit,
-                    offset,
-                    data,
-                } => {
-                    let body = data.as_deref().map(commands::read_data_arg).transpose()?;
-                    record::select_options(
-                        &context.client,
-                        record_type,
-                        id.as_deref(),
-                        fields,
-                        q.clone(),
-                        *limit,
-                        *offset,
-                        body,
-                    )
-                    .await
-                }
-            }
-        }
+        Command::Record { action } => dispatch_record(cli, action).await,
         Command::Suiteql {
             query,
             limit,
@@ -857,57 +696,8 @@ async fn dispatch(cli: &Cli) -> Result<serde_json::Value, CliError> {
             list,
             format,
             refresh,
-        } => {
-            if !*list && record_type.is_none() {
-                return Err(CliError::Usage(
-                    "describe requires either a record type or --list, e.g. `netsuite-cli describe --list` or `netsuite-cli describe customer`".into(),
-                ));
-            }
-            let context = context_for(cli.account.as_deref())?;
-            if *list {
-                return describe::list_types(&context.client).await;
-            }
-            let record_type = record_type.as_ref().expect("checked above");
-            let cache_dir = crate::config::default_cache_dir()
-                .join("metadata")
-                .join(&context.alias);
-            let config = Config::load(&crate::config::default_config_path())?;
-            let cache_ttl = Duration::from_secs(config.cache_ttl_hours.unwrap_or(24) * 3600);
-            describe::describe_type(
-                &context.client,
-                record_type,
-                *format,
-                &cache_dir,
-                *refresh,
-                cache_ttl,
-            )
-            .await
-        }
-        Command::Restlet { action } => {
-            let context = context_for(cli.account.as_deref())?;
-            match action {
-                RestletAction::Call {
-                    script,
-                    deploy,
-                    method,
-                    param,
-                    data,
-                } => {
-                    let params = commands::parse_key_value_pairs(param, "--param")?;
-                    let body = data.as_deref().map(commands::read_data_arg).transpose()?;
-                    restlet::call(
-                        &context.client,
-                        &context.restlet_base,
-                        script,
-                        deploy,
-                        method.to_method(),
-                        &params,
-                        body,
-                    )
-                    .await
-                }
-            }
-        }
+        } => dispatch_describe(cli, record_type.as_deref(), *list, *format, *refresh).await,
+        Command::Restlet { action } => dispatch_restlet(cli, action).await,
         Command::Raw {
             method,
             path,
@@ -929,38 +719,7 @@ async fn dispatch(cli: &Cli) -> Result<serde_json::Value, CliError> {
             )
             .await
         }
-        Command::Job { action } => {
-            let context = context_for(cli.account.as_deref())?;
-            match action {
-                JobAction::Submit {
-                    method,
-                    path,
-                    query,
-                    header,
-                    data,
-                    idempotency_key,
-                } => {
-                    let query_pairs = commands::parse_key_value_pairs(query, "--query")?;
-                    let header_pairs = commands::parse_header_pairs(header)?;
-                    let body = data.as_deref().map(commands::read_data_arg).transpose()?;
-                    job::submit(
-                        &context.client,
-                        method.to_method(),
-                        path,
-                        &query_pairs,
-                        &header_pairs,
-                        body,
-                        idempotency_key.clone(),
-                    )
-                    .await
-                }
-                JobAction::Status { job_id } => job::status(&context.client, job_id).await,
-                JobAction::Tasks { job_id } => job::tasks(&context.client, job_id).await,
-                JobAction::Result { job_id, task } => {
-                    job::result(&context.client, job_id, task.clone()).await
-                }
-            }
-        }
+        Command::Job { action } => dispatch_job(cli, action).await,
         Command::System { action } => {
             let context = context_for(cli.account.as_deref())?;
             match action {
@@ -973,35 +732,342 @@ async fn dispatch(cli: &Cli) -> Result<serde_json::Value, CliError> {
             SkillAction::Install { dir } => commands::skill::install(dir.as_deref()),
         },
         Command::Config { action } => {
-            let config_path = crate::config::default_config_path();
+            let config_path = crate::config::default_config_path()?;
             match action {
                 ConfigAction::Get { key } => config_cmd::get(&config_path, key.as_deref()),
                 ConfigAction::Set { key, value } => config_cmd::set(&config_path, key, value),
             }
         }
-        Command::SavedSearch { action } => match action {
-            SavedSearchAction::Run {
-                id,
+        Command::SavedSearch { action } => dispatch_saved_search(cli, action).await,
+    }
+}
+
+async fn dispatch_record(cli: &Cli, action: &RecordAction) -> Result<serde_json::Value, CliError> {
+    let context = context_for(cli.account.as_deref())?;
+    match action {
+        RecordAction::Crud(crud) => dispatch_record_crud(&context.client, crud).await,
+        RecordAction::Link(link) => dispatch_record_link(&context.client, link).await,
+        RecordAction::Preview(preview) => dispatch_record_preview(&context.client, preview).await,
+    }
+}
+
+async fn dispatch_record_crud(
+    client: &NsClient,
+    action: &RecordCrudAction,
+) -> Result<serde_json::Value, CliError> {
+    match action {
+        RecordCrudAction::Get {
+            record_type,
+            id,
+            fields,
+            expand_sub_resources,
+            sub,
+        } => {
+            record::get(
+                client,
                 record_type,
-                limit,
-                all,
-            } => {
-                let config_path = crate::config::default_config_path();
-                let config = Config::load(&config_path)?;
-                let env_alias = std::env::var("NETSUITE_ACCOUNT").ok();
-                let alias = config.resolve_alias(cli.account.as_deref(), env_alias.as_deref())?;
-                let account_id = config.accounts[&alias].account_id.clone();
-                let store: Arc<dyn SecretStore> = Arc::new(KeyringStore);
-                let secrets = ensure_tba_secrets(&alias, store, &config_path, 8899).await?;
-                let soap = crate::soap::SoapClient::new(
-                    reqwest::Client::new(),
-                    &crate::account::rest_base(&account_id),
-                    &account_id,
-                    secrets,
-                )?;
-                commands::saved_search::run(&soap, id, record_type, *limit, *all).await
-            }
-        },
+                id,
+                fields.clone(),
+                *expand_sub_resources,
+                sub.clone(),
+            )
+            .await
+        }
+        RecordCrudAction::List {
+            record_type,
+            q,
+            limit,
+            offset,
+            all,
+        } => record::list(client, record_type, q.clone(), *limit, *offset, *all).await,
+        RecordCrudAction::Create {
+            record_type,
+            data,
+            replace,
+        } => {
+            record::create(
+                client,
+                record_type,
+                commands::read_data_arg(data)?,
+                replace.clone(),
+            )
+            .await
+        }
+        RecordCrudAction::Update {
+            record_type,
+            id,
+            data,
+            replace,
+        } => {
+            record::update(
+                client,
+                record_type,
+                id,
+                commands::read_data_arg(data)?,
+                replace.clone(),
+            )
+            .await
+        }
+        RecordCrudAction::Upsert {
+            record_type,
+            external_id,
+            data,
+        } => {
+            record::upsert(
+                client,
+                record_type,
+                external_id,
+                commands::read_data_arg(data)?,
+            )
+            .await
+        }
+        RecordCrudAction::Delete { record_type, id } => {
+            record::delete(client, record_type, id).await
+        }
+    }
+}
+
+async fn dispatch_record_link(
+    client: &NsClient,
+    action: &RecordLinkAction,
+) -> Result<serde_json::Value, CliError> {
+    match action {
+        RecordLinkAction::Attach {
+            record_type,
+            id,
+            attach_type,
+            attach_id,
+            role,
+        } => {
+            record::attach(
+                client,
+                record_type,
+                id,
+                attach_type,
+                attach_id,
+                role.clone(),
+            )
+            .await
+        }
+        RecordLinkAction::Detach {
+            record_type,
+            id,
+            detach_type,
+            detach_id,
+        } => record::detach(client, record_type, id, detach_type, detach_id).await,
+        RecordLinkAction::Transform {
+            source_type,
+            source_id,
+            target_type,
+            data,
+            form,
+            fields,
+            expand_sub_resources,
+        } => {
+            let body = data.as_deref().map(commands::read_data_arg).transpose()?;
+            record::transform(
+                client,
+                source_type,
+                source_id,
+                target_type,
+                body,
+                *form,
+                fields.clone(),
+                *expand_sub_resources,
+            )
+            .await
+        }
+    }
+}
+
+async fn dispatch_record_preview(
+    client: &NsClient,
+    action: &RecordPreviewAction,
+) -> Result<serde_json::Value, CliError> {
+    match action {
+        RecordPreviewAction::CreateForm {
+            record_type,
+            data,
+            fields,
+            expand_sub_resources,
+        } => {
+            let body = data.as_deref().map(commands::read_data_arg).transpose()?;
+            record::create_form(
+                client,
+                record_type,
+                body,
+                fields.clone(),
+                *expand_sub_resources,
+            )
+            .await
+        }
+        RecordPreviewAction::EditForm {
+            record_type,
+            id,
+            data,
+            fields,
+            expand_sub_resources,
+        } => {
+            let body = data.as_deref().map(commands::read_data_arg).transpose()?;
+            record::edit_form(
+                client,
+                record_type,
+                id,
+                body,
+                fields.clone(),
+                *expand_sub_resources,
+            )
+            .await
+        }
+        RecordPreviewAction::SelectOptions {
+            record_type,
+            id,
+            fields,
+            q,
+            limit,
+            offset,
+            data,
+        } => {
+            let body = data.as_deref().map(commands::read_data_arg).transpose()?;
+            record::select_options(
+                client,
+                record_type,
+                id.as_deref(),
+                fields,
+                q.clone(),
+                *limit,
+                *offset,
+                body,
+            )
+            .await
+        }
+    }
+}
+
+async fn dispatch_describe(
+    cli: &Cli,
+    record_type: Option<&str>,
+    list: bool,
+    format: MetadataFormat,
+    refresh: bool,
+) -> Result<serde_json::Value, CliError> {
+    let record_type = match (list, record_type) {
+        (true, _) => {
+            let context = context_for(cli.account.as_deref())?;
+            return describe::list_types(&context.client).await;
+        }
+        (false, None) => {
+            return Err(CliError::Usage(
+                "describe requires either a record type or --list, e.g. `netsuite-cli describe --list` or `netsuite-cli describe customer`".into(),
+            ));
+        }
+        (false, Some(record_type)) => record_type,
+    };
+    let context = context_for(cli.account.as_deref())?;
+    let cache_dir = crate::config::default_cache_dir()?
+        .join("metadata")
+        .join(&context.alias);
+    let config = Config::load(&crate::config::default_config_path()?)?;
+    let cache_ttl = Duration::from_secs(config.cache_ttl_hours.unwrap_or(24) * 3600);
+    describe::describe_type(
+        &context.client,
+        record_type,
+        format,
+        &cache_dir,
+        refresh,
+        cache_ttl,
+    )
+    .await
+}
+
+async fn dispatch_restlet(
+    cli: &Cli,
+    action: &RestletAction,
+) -> Result<serde_json::Value, CliError> {
+    let context = context_for(cli.account.as_deref())?;
+    match action {
+        RestletAction::Call {
+            script,
+            deploy,
+            method,
+            param,
+            data,
+        } => {
+            let params = commands::parse_key_value_pairs(param, "--param")?;
+            let body = data.as_deref().map(commands::read_data_arg).transpose()?;
+            restlet::call(
+                &context.client,
+                &context.restlet_base,
+                script,
+                deploy,
+                method.to_method(),
+                &params,
+                body,
+            )
+            .await
+        }
+    }
+}
+
+async fn dispatch_job(cli: &Cli, action: &JobAction) -> Result<serde_json::Value, CliError> {
+    let context = context_for(cli.account.as_deref())?;
+    match action {
+        JobAction::Submit {
+            method,
+            path,
+            query,
+            header,
+            data,
+            idempotency_key,
+        } => {
+            let query_pairs = commands::parse_key_value_pairs(query, "--query")?;
+            let header_pairs = commands::parse_header_pairs(header)?;
+            let body = data.as_deref().map(commands::read_data_arg).transpose()?;
+            job::submit(
+                &context.client,
+                method.to_method(),
+                path,
+                &query_pairs,
+                &header_pairs,
+                body,
+                idempotency_key.clone(),
+            )
+            .await
+        }
+        JobAction::Status { job_id } => job::status(&context.client, job_id).await,
+        JobAction::Tasks { job_id } => job::tasks(&context.client, job_id).await,
+        JobAction::Result { job_id, task } => {
+            job::result(&context.client, job_id, task.clone()).await
+        }
+    }
+}
+
+async fn dispatch_saved_search(
+    cli: &Cli,
+    action: &SavedSearchAction,
+) -> Result<serde_json::Value, CliError> {
+    match action {
+        SavedSearchAction::Run {
+            id,
+            record_type,
+            limit,
+            all,
+        } => {
+            let config_path = crate::config::default_config_path()?;
+            let config = Config::load(&config_path)?;
+            let env_alias = std::env::var("NETSUITE_ACCOUNT").ok();
+            let alias = config.resolve_alias(cli.account.as_deref(), env_alias.as_deref())?;
+            let account_id = config.accounts[&alias].account_id.clone();
+            let store: Arc<dyn SecretStore> = Arc::new(KeyringStore);
+            let secrets = ensure_tba_secrets(&alias, store, &config_path, 8899).await?;
+            let soap = crate::soap::SoapClient::new(
+                reqwest::Client::new(),
+                &crate::account::rest_base(&account_id),
+                &account_id,
+                secrets,
+            )?;
+            commands::saved_search::run(&soap, id, record_type, *limit, *all).await
+        }
     }
 }
 
@@ -1096,7 +1162,7 @@ async fn dispatch_account(
     cli: &Cli,
     action: &AccountAction,
 ) -> Result<serde_json::Value, CliError> {
-    let config_path = crate::config::default_config_path();
+    let config_path = crate::config::default_config_path()?;
     let store: Arc<dyn SecretStore> = Arc::new(KeyringStore);
     match action {
         AccountAction::Add {
@@ -1165,26 +1231,15 @@ async fn dispatch_account(
             client_id,
             paste,
         } => {
-            let client_id =
-                resolve_client_id_for_alias(store.as_ref(), alias, client_id.as_deref())?;
-            let add_result = account::login(
+            account_login(
                 &config_path,
-                store.clone(),
+                store,
                 alias,
                 account_id.as_deref(),
-                &client_id,
+                client_id.as_deref(),
                 *paste,
             )
-            .await?;
-            Ok(offer_soap_setup(
-                alias,
-                &config_path,
-                store.clone(),
-                account::LOGIN_CALLBACK_PORT,
-                *paste,
-                add_result,
-            )
-            .await)
+            .await
         }
         AccountAction::List => account::list(&config_path),
         AccountAction::SetDefault { alias } => account::set_default(&config_path, alias),
@@ -1195,31 +1250,61 @@ async fn dispatch_account(
             port,
             paste,
         } => {
-            let config = Config::load(&config_path)?;
-            let env_alias = std::env::var("NETSUITE_ACCOUNT").ok();
-            let resolved_alias = config.resolve_alias(
-                alias.as_deref().or(cli.account.as_deref()),
-                env_alias.as_deref(),
-            )?;
-            if *reauth {
-                reauthenticate(
-                    &config,
-                    &config_path,
-                    store.clone(),
-                    &resolved_alias,
-                    *port,
-                    *paste,
-                )
-                .await?;
-            }
-            let context = context_for(Some(&resolved_alias))?;
-            account::test(&context.client, &resolved_alias).await
+            let requested_alias = alias.as_deref().or(cli.account.as_deref());
+            account_test(&config_path, store, requested_alias, *reauth, *port, *paste).await
         }
         AccountAction::SoapAuth { alias, port, paste } => {
             account::soap_auth(&config_path, store.clone(), alias, *port, *paste).await
         }
         AccountAction::Cert { action } => dispatch_cert(cli, action, store).await,
     }
+}
+
+async fn account_login(
+    config_path: &Path,
+    store: Arc<dyn SecretStore>,
+    alias: &str,
+    account_id: Option<&str>,
+    client_id: Option<&str>,
+    paste: bool,
+) -> Result<serde_json::Value, CliError> {
+    let client_id = resolve_client_id_for_alias(store.as_ref(), alias, client_id)?;
+    let add_result = account::login(
+        config_path,
+        store.clone(),
+        alias,
+        account_id,
+        &client_id,
+        paste,
+    )
+    .await?;
+    Ok(offer_soap_setup(
+        alias,
+        config_path,
+        store,
+        account::LOGIN_CALLBACK_PORT,
+        paste,
+        add_result,
+    )
+    .await)
+}
+
+async fn account_test(
+    config_path: &Path,
+    store: Arc<dyn SecretStore>,
+    requested_alias: Option<&str>,
+    reauth: bool,
+    port: u16,
+    paste: bool,
+) -> Result<serde_json::Value, CliError> {
+    let config = Config::load(config_path)?;
+    let env_alias = std::env::var("NETSUITE_ACCOUNT").ok();
+    let resolved_alias = config.resolve_alias(requested_alias, env_alias.as_deref())?;
+    if reauth {
+        reauthenticate(&config, config_path, store, &resolved_alias, port, paste).await?;
+    }
+    let context = context_for(Some(&resolved_alias))?;
+    account::test(&context.client, &resolved_alias).await
 }
 
 async fn dispatch_cert(

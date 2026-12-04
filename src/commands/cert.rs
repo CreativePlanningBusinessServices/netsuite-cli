@@ -17,16 +17,24 @@ use crate::client::NsClient;
 use crate::error::CliError;
 
 /// NetSuite rejects certificates whose validity exceeds two years.
-pub const MAX_VALIDITY_DAYS: u64 = 730;
+pub const MAX_VALIDITY_DAYS: i64 = 730;
 
+/// Generates an EC P-256 private key and a self-signed certificate valid for `days`, writing the
+/// key (owner-only on Unix) to `key_out` and the certificate to `cert_out`.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if `days` is outside 1 to [`MAX_VALIDITY_DAYS`], if either output
+/// file already exists and `force` is false, if key generation, certificate signing or expiry
+/// formatting fails, or if either file cannot be written.
 pub fn generate(
     key_out: &Path,
     cert_out: &Path,
-    days: u64,
+    days: i64,
     common_name: &str,
     force: bool,
 ) -> Result<Value, CliError> {
-    if days == 0 || days > MAX_VALIDITY_DAYS {
+    if !(1..=MAX_VALIDITY_DAYS).contains(&days) {
         return Err(CliError::Usage(format!(
             "--days must be between 1 and {MAX_VALIDITY_DAYS} (NetSuite's two-year certificate \
              validity ceiling), got {days}"
@@ -55,11 +63,13 @@ pub fn generate(
         .distinguished_name
         .push(rcgen::DnType::CommonName, common_name);
     params.not_before = time::OffsetDateTime::now_utc();
-    params.not_after = params.not_before + time::Duration::days(days as i64);
+    params.not_after = params.not_before + time::Duration::days(days);
     let valid_until = params
         .not_after
         .format(&time::format_description::well_known::Rfc3339)
-        .expect("RFC3339-formattable timestamp");
+        .map_err(|format_error| {
+            CliError::Usage(format!("cannot format certificate expiry: {format_error}"))
+        })?;
     let certificate = params.self_signed(&key_pair).map_err(|sign_error| {
         CliError::Usage(format!("cannot self-sign certificate: {sign_error}"))
     })?;
@@ -75,6 +85,11 @@ pub fn generate(
     }))
 }
 
+/// Lists the certificates registered for `client_id`.
+///
+/// # Errors
+///
+/// Returns any error from the certificates request (see [`NsClient::request`]).
 pub async fn list(
     client: &NsClient,
     restlet_base: &str,
@@ -93,6 +108,13 @@ pub async fn list(
     Ok(json!({"certificates": certificates}))
 }
 
+/// Uploads the PEM certificate at `cert_path` for `client_id`, mapped to the given `entity` and
+/// `role`.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if the file cannot be read, contains a private key, or is not a PEM
+/// certificate. Returns any error from the upload request (see [`NsClient::request`]).
 pub async fn upload(
     client: &NsClient,
     restlet_base: &str,
@@ -142,6 +164,11 @@ pub async fn upload(
     Ok(json!({"certificateId": certificate_id, "details": details}))
 }
 
+/// Revokes the certificate `certificate_id` registered for `client_id`.
+///
+/// # Errors
+///
+/// Returns any error from the revoke request (see [`NsClient::request`]).
 pub async fn revoke(
     client: &NsClient,
     restlet_base: &str,
@@ -176,8 +203,7 @@ fn certificates_url(restlet_base: &str, client_id: &str) -> String {
 /// "entity": "-5"`); send numerics as numbers and fall back to strings for anything else.
 fn id_value(raw: &str) -> Value {
     raw.parse::<i64>()
-        .map(Value::from)
-        .unwrap_or_else(|_parse_error| Value::from(raw))
+        .map_or_else(|_parse_error| Value::from(raw), Value::from)
 }
 
 fn write_file(path: &Path, contents: &str) -> Result<(), CliError> {

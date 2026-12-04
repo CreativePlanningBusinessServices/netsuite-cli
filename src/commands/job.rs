@@ -3,6 +3,13 @@ use serde_json::{Value, json};
 use crate::client::NsClient;
 use crate::error::CliError;
 
+/// Submits an asynchronous REST request and returns the new job's id and `Location`.
+///
+/// # Errors
+///
+/// Returns any error from the submit request (see [`NsClient::request`]), and [`CliError::Api`]
+/// if the request succeeds but the response has no `Location` header, since the job id is then
+/// unknown.
 pub async fn submit(
     client: &NsClient,
     http_method: reqwest::Method,
@@ -42,6 +49,7 @@ pub async fn submit(
 /// first, then an optional idempotency key, then any caller-supplied `--header`
 /// values (e.g. the `application/vnd.oracle.resource+json; type=collection`
 /// content-type required for a batch record-collection write).
+#[must_use]
 pub fn submit_headers(
     idempotency_key: Option<&str>,
     extra: &[(String, String)],
@@ -54,6 +62,11 @@ pub fn submit_headers(
     headers
 }
 
+/// Returns the status of job `job_id`.
+///
+/// # Errors
+///
+/// Returns any error from the status request (see [`NsClient::request`]).
 pub async fn status(client: &NsClient, job_id: &str) -> Result<Value, CliError> {
     let response = client
         .request(
@@ -67,6 +80,11 @@ pub async fn status(client: &NsClient, job_id: &str) -> Result<Value, CliError> 
     Ok(response.body.unwrap_or(Value::Null))
 }
 
+/// Lists the tasks of job `job_id`.
+///
+/// # Errors
+///
+/// Returns any error from the task-list request (see [`NsClient::request`]).
 pub async fn tasks(client: &NsClient, job_id: &str) -> Result<Value, CliError> {
     let response = client
         .request(
@@ -80,6 +98,13 @@ pub async fn tasks(client: &NsClient, job_id: &str) -> Result<Value, CliError> {
     Ok(response.body.unwrap_or(Value::Null))
 }
 
+/// Returns the result of a task of job `job_id`; with `task_id` of `None` the job must have
+/// exactly one task.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if `task_id` is `None` and the job does not have exactly one task.
+/// Returns any error from the task-list or result request (see [`NsClient::request`]).
 pub async fn result(
     client: &NsClient,
     job_id: &str,

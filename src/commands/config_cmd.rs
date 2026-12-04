@@ -8,6 +8,11 @@ use crate::error::CliError;
 const VALID_KEYS: [&str; 2] = ["default_account", "cache_ttl_hours"];
 const DEFAULT_CACHE_TTL_HOURS: u64 = 24;
 
+/// Returns the value of config `key`, or all settable keys when `key` is `None`.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if the config cannot be loaded or `key` is not a valid config key.
 pub fn get(config_path: &Path, key: Option<&str>) -> Result<Value, CliError> {
     let config = Config::load(config_path)?;
     match key {
@@ -23,6 +28,13 @@ pub fn get(config_path: &Path, key: Option<&str>) -> Result<Value, CliError> {
     }
 }
 
+/// Sets config `key` to `value` and saves the config.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if the config cannot be loaded or saved, `key` is not a valid
+/// config key, `value` is not a registered account alias (for `default_account`), or `value` is
+/// not a non-negative integer (for `cache_ttl_hours`).
 pub fn set(config_path: &Path, key: &str, value: &str) -> Result<Value, CliError> {
     let mut config = Config::load(config_path)?;
     let result = match key {

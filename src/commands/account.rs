@@ -1,7 +1,7 @@
+use crate::auth::now_epoch;
 use std::io::IsTerminal;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
@@ -14,6 +14,15 @@ use crate::config::{AccountEntry, AuthFlow, Config};
 use crate::error::CliError;
 use crate::secrets::{AccountSecrets, CachedToken, SecretStore, TbaSecrets};
 
+/// Registers `alias` for M2M (certificate) auth: validates the private key, writes the config
+/// entry, and stores the credentials in the secret store.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if the key file cannot be read or the config cannot be loaded or
+/// written, and [`CliError::Auth`] if the key is not a usable RSA or EC PEM, the credentials
+/// cannot be serialized, or the secret store fails. On Windows it also returns
+/// [`CliError::Usage`] if the serialized credentials exceed Credential Manager's size limit.
 pub fn add_m2m(
     config_path: &Path,
     store: &dyn SecretStore,
@@ -36,7 +45,11 @@ pub fn add_m2m(
         cert_id: cert_id.to_string(),
         private_key_pem,
     };
-    let serialized_secrets = serde_json::to_string(&secrets).expect("serializable");
+    let serialized_secrets = serde_json::to_string(&secrets).map_err(|serialize_error| {
+        CliError::Auth(format!(
+            "cannot serialize M2M credentials: {serialize_error}"
+        ))
+    })?;
     if cfg!(windows) && exceeds_windows_credential_limit(serialized_secrets.len()) {
         return Err(CliError::Usage(format!(
             "this M2M credential is {} bytes serialized, which exceeds Windows Credential \
@@ -70,6 +83,13 @@ fn exceeds_windows_credential_limit(serialized_len: usize) -> bool {
     serialized_len > WINDOWS_CREDENTIAL_BLOB_LIMIT_BYTES
 }
 
+/// Registers `alias` for auth-code (OAuth 2.0) auth by running the interactive login flow for
+/// `account_id`, then storing the resulting tokens.
+///
+/// # Errors
+///
+/// Returns any error from [`authcode::run_login_flow`], [`CliError::Usage`] if the config cannot
+/// be loaded or written, and [`CliError::Auth`] if the secret store fails.
 pub async fn add_auth_code(
     config_path: &Path,
     store: Arc<dyn SecretStore>,
@@ -93,12 +113,18 @@ pub async fn add_auth_code(
 }
 
 /// `account login` has no --port flag: the registered redirect URI on the integration record
-/// is http://localhost:8899/callback and OAuth requires an exact match.
+/// is <http://localhost:8899/callback> and OAuth requires an exact match.
 pub const LOGIN_CALLBACK_PORT: u16 = 8899;
 
 /// One-shot browser login. With `account_id: None` the account is discovered from the OAuth
 /// callback (NetSuite's own account/role chooser decides). Stores the alias exactly like
 /// `add_auth_code`, so the result works with every command including the cert bootstrap.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if the config cannot be loaded or written, or if `alias` is
+/// already registered for M2M auth. Returns any error from [`authcode::run_login_flow`], and
+/// [`CliError::Auth`] if the secret store fails.
 pub async fn login(
     config_path: &Path,
     store: Arc<dyn SecretStore>,
@@ -153,7 +179,7 @@ pub async fn login(
 /// Refuses to let `login()` run against an alias already registered for M2M (certificate) auth:
 /// `store_auth_code_account` unconditionally overwrites both the config entry and the keychain
 /// secrets for `alias`, so an unattended agent alias set up via `account add --flow m2m` would
-/// silently lose its cert_id + private-key PEM to a casual `account login <alias>`. Auth-code
+/// silently lose its `cert_id` + private-key PEM to a casual `account login <alias>`. Auth-code
 /// entries and unknown aliases are fine — re-login of an existing auth-code alias, or first-time
 /// registration of a new one, is exactly what `login()` is for.
 fn ensure_login_wont_clobber_m2m(config: &Config, alias: &str) -> Result<(), CliError> {
@@ -209,6 +235,12 @@ fn handle_account_switch(
 /// Mints a never-expiring SOAP (TBA) token via browser consent and stores it alongside the
 /// consumer pair used to obtain it, so a later `soap_auth` re-run (or the SOAP client itself)
 /// can find both without prompting again.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if `alias` is unknown or the config cannot be loaded. Returns
+/// [`CliError::Auth`] if the consumer pair cannot be resolved (see [`resolve_consumer_pair`]) or
+/// the secret store fails, and any error from [`tba::run_tba_flow`].
 pub async fn soap_auth(
     config_path: &Path,
     store: Arc<dyn SecretStore>,
@@ -275,6 +307,12 @@ pub async fn soap_auth(
 /// `interactive` (whether stdin is a TTY) is a parameter rather than checked here so tests can
 /// exercise the non-interactive error branch deterministically instead of hanging on the prompt
 /// when run from a real terminal.
+///
+/// # Errors
+///
+/// Returns [`CliError::Auth`] if the secret store fails, if no consumer pair is available from
+/// the environment or the store and `interactive` is false, or if reading the prompted key or
+/// secret fails.
 pub fn resolve_consumer_pair(
     store: &dyn SecretStore,
     alias: &str,
@@ -316,23 +354,40 @@ pub fn resolve_consumer_pair(
     ))
 }
 
+/// Lists the registered accounts, marking the default.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if the config cannot be loaded, and [`CliError::Auth`] if an
+/// account's auth flow cannot be serialized.
 pub fn list(config_path: &Path) -> Result<Value, CliError> {
     let config = Config::load(config_path)?;
-    let accounts: Vec<Value> = config
+    let accounts = config
         .accounts
         .iter()
         .map(|(alias, entry)| {
-            json!({
+            let flow = serde_json::to_value(entry.flow).map_err(|serialize_error| {
+                CliError::Auth(format!(
+                    "cannot serialize auth flow for '{alias}': {serialize_error}"
+                ))
+            })?;
+            Ok(json!({
                 "alias": alias,
                 "accountId": entry.account_id,
-                "flow": serde_json::to_value(entry.flow).expect("flow is serializable"),
+                "flow": flow,
                 "default": config.default_account.as_deref() == Some(alias.as_str()),
-            })
+            }))
         })
-        .collect();
+        .collect::<Result<Vec<Value>, CliError>>()?;
     Ok(json!({"accounts": accounts}))
 }
 
+/// Removes `alias` from the config and deletes its stored secrets.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if the config cannot be loaded or saved or `alias` is unknown, and
+/// [`CliError::Auth`] if the secret store fails.
 pub fn remove(config_path: &Path, store: &dyn SecretStore, alias: &str) -> Result<Value, CliError> {
     let mut config = Config::load(config_path)?;
     if config.accounts.remove(alias).is_none() {
@@ -353,6 +408,11 @@ pub fn remove(config_path: &Path, store: &dyn SecretStore, alias: &str) -> Resul
     Ok(json!({"removed": alias}))
 }
 
+/// Makes `alias` the default account.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if the config cannot be loaded or saved or `alias` is unknown.
 pub fn set_default(config_path: &Path, alias: &str) -> Result<Value, CliError> {
     let mut config = Config::load(config_path)?;
     if !config.accounts.contains_key(alias) {
@@ -370,6 +430,12 @@ pub fn set_default(config_path: &Path, alias: &str) -> Result<Value, CliError> {
 /// against live accounts, versus ~0.3s here). serverTime also needs no record-level permission, so
 /// a minimally-scoped integration role fails here only when the credentials are genuinely bad,
 /// instead of when the role happens to lack customer read access.
+///
+/// # Errors
+///
+/// Returns [`CliError::Network`] if the request cannot be sent or its response cannot be read,
+/// [`CliError::Api`] if NetSuite rejects the request (including a 401 that persists after the
+/// automatic token refresh), and [`CliError::Auth`] if an access token cannot be obtained.
 pub async fn test(client: &NsClient, alias: &str) -> Result<Value, CliError> {
     crate::commands::system::server_time(client).await?;
     Ok(json!({"alias": alias, "ok": true}))
@@ -446,10 +512,7 @@ fn store_auth_code_account(
     // credentials around; the fresh token is set right below, but clear first for consistency
     // with add_m2m and in case set_token below is ever skipped or fails.
     store.delete_token(alias)?;
-    let now_epoch = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
+    let now_epoch = now_epoch();
     store.set_token(
         alias,
         &CachedToken {
@@ -459,6 +522,9 @@ fn store_auth_code_account(
     )?;
     Ok(json!({"alias": alias, "accountId": account_id, "flow": "auth-code"}))
 }
+
+#[cfg(test)]
+mod command_tests;
 
 #[cfg(test)]
 mod tests {
@@ -606,7 +672,7 @@ mod tests {
                 assert_eq!(client_id, "CID");
                 assert_eq!(refresh_token.as_deref(), Some("REFRESH1"));
             }
-            other => panic!("wrong variant: {other:?}"),
+            other @ AccountSecrets::M2m { .. } => panic!("wrong variant: {other:?}"),
         }
         assert_eq!(
             store.get_token("dev").unwrap().unwrap().access_token,
@@ -785,7 +851,7 @@ mod tests {
 
     /// A real (throwaway, never used against any NetSuite account) RSA-4096 PKCS8 key so
     /// `validate_m2m_key`'s signing check passes and the test reaches the size pre-check.
-    /// Serializes to well over the 2500-byte threshold once wrapped in AccountSecrets JSON.
+    /// Serializes to well over the 2500-byte threshold once wrapped in `AccountSecrets` JSON.
     const OVERSIZED_RSA_4096_PEM: &str = "-----BEGIN PRIVATE KEY-----\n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\ngznu7ktsVpeg+gKQidVqlgpLTXeaA4E=\n-----END PRIVATE KEY-----\n";
 
     #[test]

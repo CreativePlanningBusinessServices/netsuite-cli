@@ -8,6 +8,13 @@ const DEFAULT_PAGE_LIMIT: u64 = 1000;
 /// NetSuite's documented maximum page count for a single listing traversal.
 const MAX_PAGES: u32 = 1000;
 
+/// Runs a SuiteQL query and returns its rows. With `fetch_all` it follows pagination, up to
+/// NetSuite's page cap, and merges the pages; otherwise it returns the single page at `offset`.
+///
+/// # Errors
+///
+/// Returns any error from a page request (see [`NsClient::request`]). With `fetch_all`, an error
+/// on any page fails the whole call.
 pub async fn run(
     client: &NsClient,
     query_text: &str,
@@ -39,7 +46,7 @@ pub async fn run(
             return Ok(page);
         }
         pages_fetched += 1;
-        let page_item_count = page["items"].as_array().map(Vec::len).unwrap_or(0);
+        let page_item_count = page["items"].as_array().map_or(0, Vec::len);
         merged_items.extend(page["items"].as_array().cloned().unwrap_or_default());
 
         let total = page["totalResults"].clone();

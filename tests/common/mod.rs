@@ -19,5 +19,5 @@ impl TokenProvider for StaticToken {
 }
 
 pub fn client_for(server: &MockServer) -> NsClient {
-    NsClient::new(reqwest::Client::new(), server.uri(), Arc::new(StaticToken))
+    NsClient::new(reqwest::Client::new(), &server.uri(), Arc::new(StaticToken))
 }

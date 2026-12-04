@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
-use netsuite_cli::auth::TokenProvider;
-use netsuite_cli::auth::authcode::{AuthCodeProvider, exchange_code};
-use netsuite_cli::error::CliError;
-use netsuite_cli::secrets::{AccountSecrets, CachedToken, MemoryStore, SecretStore};
+use crate::auth::TokenProvider;
+use crate::auth::authcode::{AuthCodeProvider, exchange_code};
+use crate::error::CliError;
+use crate::secrets::{AccountSecrets, CachedToken, MemoryStore, SecretStore};
 use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -34,14 +34,10 @@ impl SecretStore for FailingOnSetStore {
     fn delete_token(&self, alias: &str) -> Result<(), CliError> {
         self.inner.delete_token(alias)
     }
-    fn get_tba(&self, alias: &str) -> Result<Option<netsuite_cli::secrets::TbaSecrets>, CliError> {
+    fn get_tba(&self, alias: &str) -> Result<Option<crate::secrets::TbaSecrets>, CliError> {
         self.inner.get_tba(alias)
     }
-    fn set_tba(
-        &self,
-        alias: &str,
-        secrets: &netsuite_cli::secrets::TbaSecrets,
-    ) -> Result<(), CliError> {
+    fn set_tba(&self, alias: &str, secrets: &crate::secrets::TbaSecrets) -> Result<(), CliError> {
         self.inner.set_tba(alias, secrets)
     }
     fn delete_tba(&self, alias: &str) -> Result<(), CliError> {
@@ -113,9 +109,9 @@ async fn provider_refreshes_and_persists_rotated_refresh_token() {
 
     match store.get("dev").unwrap().unwrap() {
         AccountSecrets::AuthCode { refresh_token, .. } => {
-            assert_eq!(refresh_token.as_deref(), Some("RT_NEW")) // rotation persisted
+            assert_eq!(refresh_token.as_deref(), Some("RT_NEW")); // rotation persisted
         }
-        other => panic!("wrong variant: {other:?}"),
+        other @ AccountSecrets::M2m { .. } => panic!("wrong variant: {other:?}"),
     }
 }
 
@@ -159,9 +155,9 @@ async fn refresh_without_rotated_token_still_succeeds_and_leaves_old_refresh_sto
     // left as-is rather than being silently cleared.
     match store.get("dev").unwrap().unwrap() {
         AccountSecrets::AuthCode { refresh_token, .. } => {
-            assert_eq!(refresh_token.as_deref(), Some("RT_OLD"))
+            assert_eq!(refresh_token.as_deref(), Some("RT_OLD"));
         }
-        other => panic!("wrong variant: {other:?}"),
+        other @ AccountSecrets::M2m { .. } => panic!("wrong variant: {other:?}"),
     }
 }
 

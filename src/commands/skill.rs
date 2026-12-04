@@ -14,6 +14,14 @@ pub enum SkillTarget {
     Skip(&'static str),
 }
 
+/// Installs the embedded `SKILL.md` to `dir_override`, or to the Claude config dir's skills
+/// folder when no override is given. Skips, reporting why, if there is no Claude config dir or the
+/// target is a symlink, and does nothing if the installed copy is already current.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if the target directory cannot be created or the file cannot be
+/// written.
 pub fn install(dir_override: Option<&Path>) -> Result<Value, CliError> {
     let config_base = config_base_dir();
     let base_exists = config_base.as_deref().is_some_and(Path::exists);
@@ -50,6 +58,7 @@ pub fn install(dir_override: Option<&Path>) -> Result<Value, CliError> {
     Ok(installed_json(&path, true, None))
 }
 
+#[must_use]
 pub fn resolve_target(
     dir_override: Option<&Path>,
     config_base: Option<&Path>,
@@ -128,9 +137,9 @@ mod tests {
                 assert_eq!(
                     path,
                     PathBuf::from("/home/x/.claude/skills/netsuite-cli/SKILL.md")
-                )
+                );
             }
-            other => panic!("expected Write, got {other:?}"),
+            other @ SkillTarget::Skip(_) => panic!("expected Write, got {other:?}"),
         }
     }
 
@@ -138,7 +147,7 @@ mod tests {
     fn dir_override_targets_skill_md_and_ignores_base_existence() {
         match resolve_target(Some(Path::new("/tmp/dest")), None, false) {
             SkillTarget::Write(path) => assert_eq!(path, PathBuf::from("/tmp/dest/SKILL.md")),
-            other => panic!("expected Write, got {other:?}"),
+            other @ SkillTarget::Skip(_) => panic!("expected Write, got {other:?}"),
         }
     }
 
@@ -146,7 +155,7 @@ mod tests {
     fn dir_override_that_already_names_skill_md_is_used_verbatim() {
         match resolve_target(Some(Path::new("/tmp/dest/SKILL.md")), None, false) {
             SkillTarget::Write(path) => assert_eq!(path, PathBuf::from("/tmp/dest/SKILL.md")),
-            other => panic!("expected Write, got {other:?}"),
+            other @ SkillTarget::Skip(_) => panic!("expected Write, got {other:?}"),
         }
     }
 }

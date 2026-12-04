@@ -21,6 +21,12 @@ pub struct SoapClient {
 }
 
 impl SoapClient {
+    /// Builds a SOAP client for `account_id` at `base`, signing requests with the TBA `secrets`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError::Auth`] if `secrets` has no minted token id and secret, which means
+    /// `account soap-auth` has not been run for this account.
     pub fn new(
         http: reqwest::Client,
         base: &str,
@@ -46,6 +52,15 @@ impl SoapClient {
         })
     }
 
+    /// Starts a saved search of `search_type`, identified by `saved_search_id` under the SOAP
+    /// attribute `id_attribute`, and returns its first page of `page_size` rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError::Network`] if the request cannot be sent or its response cannot be read.
+    /// Returns [`CliError::Auth`] if NetSuite reports a login or permission failure, and
+    /// [`CliError::Api`] for other SOAP faults, an unsuccessful search status, an unparseable
+    /// body, or a non-XML body.
     pub async fn search(
         &self,
         search_type: &SearchType,
@@ -63,6 +78,14 @@ impl SoapClient {
         self.post("search", envelope).await
     }
 
+    /// Fetches page `page_index` of the search `search_id` started by [`SoapClient::search`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError::Network`] if the request cannot be sent or its response cannot be read.
+    /// Returns [`CliError::Auth`] if NetSuite reports a login or permission failure, and
+    /// [`CliError::Api`] for other SOAP faults, an unsuccessful search status, an unparseable
+    /// body, or a non-XML body.
     pub async fn search_more(
         &self,
         search_id: &str,
@@ -74,7 +97,7 @@ impl SoapClient {
 
     fn passport(&self) -> TokenPassport {
         let nonce = tba::generate_nonce();
-        let timestamp = tba::epoch_seconds();
+        let timestamp = crate::auth::now_epoch();
         let signature = tba::token_passport_signature(
             &self.account_id,
             &self.consumer_key,
@@ -119,7 +142,7 @@ impl SoapClient {
             CliError::Network(format!("reading SOAP response failed: {read_error}"))
         })?;
         // Faults arrive with HTTP 500 but the body is authoritative either way.
-        if body.contains("<") {
+        if body.contains('<') {
             return parse_search_response(&body)
                 .map_err(|error| fill_in_real_status(error, http_status, is_success_status));
         }

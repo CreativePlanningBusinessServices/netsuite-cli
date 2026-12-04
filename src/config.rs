@@ -36,6 +36,11 @@ pub enum AuthFlow {
 }
 
 impl Config {
+    /// Loads the config at `path`, or an empty default config if the file does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError::Usage`] if the file cannot be read or is not valid config TOML.
     pub fn load(path: &Path) -> Result<Config, CliError> {
         if !path.exists() {
             return Ok(Config::default());
@@ -51,18 +56,32 @@ impl Config {
         })
     }
 
+    /// Writes the config to `path`, creating parent directories as needed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError::Usage`] if a directory cannot be created, the config cannot be
+    /// serialized, or the file cannot be written.
     pub fn save(&self, path: &Path) -> Result<(), CliError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|io_error| {
                 CliError::Usage(format!("cannot create {}: {io_error}", parent.display()))
             })?;
         }
-        let raw = toml::to_string_pretty(self).expect("config serializable");
+        let raw = toml::to_string_pretty(self).map_err(|serialize_error| {
+            CliError::Usage(format!("cannot serialize config: {serialize_error}"))
+        })?;
         std::fs::write(path, raw).map_err(|io_error| {
             CliError::Usage(format!("cannot write {}: {io_error}", path.display()))
         })
     }
 
+    /// Picks the account alias to use: `flag`, else `env`, else the configured default.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError::Usage`] if no alias is selected by any of those, or if the selected
+    /// alias is not a registered account.
     pub fn resolve_alias(&self, flag: Option<&str>, env: Option<&str>) -> Result<String, CliError> {
         let alias = flag
             .map(str::to_string)
@@ -79,18 +98,28 @@ impl Config {
     }
 }
 
-pub fn default_config_path() -> PathBuf {
-    directories::ProjectDirs::from("com", "CreativePlanning", "netsuite-cli")
-        .expect("resolvable home directory")
-        .config_dir()
-        .join("config.toml")
+fn project_dirs() -> Result<directories::ProjectDirs, CliError> {
+    directories::ProjectDirs::from("com", "CreativePlanning", "netsuite-cli").ok_or_else(|| {
+        CliError::Usage("cannot determine the home directory for config and cache files".into())
+    })
 }
 
-pub fn default_cache_dir() -> PathBuf {
-    directories::ProjectDirs::from("com", "CreativePlanning", "netsuite-cli")
-        .expect("resolvable home directory")
-        .cache_dir()
-        .to_path_buf()
+/// Path of the config file in the platform's per-user config directory.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if the user's home directory cannot be determined.
+pub fn default_config_path() -> Result<PathBuf, CliError> {
+    Ok(project_dirs()?.config_dir().join("config.toml"))
+}
+
+/// Path of the cache directory in the platform's per-user cache location.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if the user's home directory cannot be determined.
+pub fn default_cache_dir() -> Result<PathBuf, CliError> {
+    Ok(project_dirs()?.cache_dir().to_path_buf())
 }
 
 #[cfg(test)]

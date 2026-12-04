@@ -1,3 +1,4 @@
+#[must_use]
 pub fn rest_base(account_id: &str) -> String {
     format!(
         "https://{}.suitetalk.api.netsuite.com",
@@ -5,6 +6,7 @@ pub fn rest_base(account_id: &str) -> String {
     )
 }
 
+#[must_use]
 pub fn restlet_base(account_id: &str) -> String {
     format!(
         "https://{}.restlets.api.netsuite.com",
@@ -12,10 +14,12 @@ pub fn restlet_base(account_id: &str) -> String {
     )
 }
 
+#[must_use]
 pub fn app_base(account_id: &str) -> String {
     format!("https://{}.app.netsuite.com", account_domain_id(account_id))
 }
 
+#[must_use]
 pub fn account_domain_id(account_id: &str) -> String {
     account_id.to_lowercase().replace('_', "-")
 }
