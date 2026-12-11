@@ -7,9 +7,12 @@ use clap::{Parser, Subcommand};
 
 use crate::builtin;
 use crate::client::NsClient;
+use crate::commands::batch::journal::{BatchOp, ChunkInput, Journal, JournalStore, RunSpec};
+use crate::commands::batch::summary::RunStatus;
 use crate::commands::describe::MetadataFormat;
 use crate::commands::{
-    self, account, cert, config_cmd, describe, job, raw, record, restlet, suiteql, system, update,
+    self, account, batch, cert, config_cmd, describe, job, raw, record, restlet, suiteql, system,
+    update,
 };
 use crate::config::{AuthFlow, Config};
 use crate::context::context_for;
@@ -95,6 +98,23 @@ pub enum Command {
         header: Vec<String>,
         #[arg(long)]
         data: Option<String>,
+    },
+    /// Bulk create/update/upsert/delete: chunks of <=100 records as async jobs, a few at a time
+    #[command(
+        after_help = "Use this instead of looping `record create/update/delete` over many records: \
+a loop spends one account concurrency slot per call, while batch caps in-flight jobs (--concurrency).\n\n\
+Examples:\n  netsuite-cli batch create customer --data @customers.jsonl\n  \
+netsuite-cli batch update customer --data '[{\"id\":42,\"email\":\"a@b.co\"},{\"externalId\":\"ACME-1\",\"phone\":\"555\"}]'\n  \
+netsuite-cli batch upsert customer --data - < records.json --timeout 90s\n  \
+netsuite-cli batch delete customer --ids 101,102,eid:ACME-7\n  \
+netsuite-cli batch wait b1a2b3c4d --timeout 90s\n  \
+netsuite-cli batch watch b1a2b3c4d\n\n\
+Exit codes: 0 all succeeded, 5 some records failed (summary on stdout), 6 still pending \
+(resume with `batch wait <runId>`), 1-4 as for other commands."
+    )]
+    Batch {
+        #[command(subcommand)]
+        action: BatchAction,
     },
     /// Submit and track asynchronous (Prefer: respond-async) requests
     Job {
@@ -260,6 +280,100 @@ pub enum RestletAction {
 }
 
 #[derive(Subcommand)]
+pub enum BatchAction {
+    /// Create records (POST)
+    #[command(
+        after_help = "Example: netsuite-cli batch create customer --data @customers.jsonl\n\n--data: a JSON array of record bodies, {\"items\": [...]}, or JSON Lines; inline, @file, or - for stdin."
+    )]
+    Create {
+        record_type: String,
+        #[arg(long)]
+        data: String,
+        #[command(flatten)]
+        run: BatchRunArgs,
+    },
+    /// Update existing records (PATCH); each item needs "id" or "externalId"
+    #[command(
+        after_help = "Example: netsuite-cli batch update customer --data '[{\"id\":42,\"email\":\"a@b.co\"}]'\n\nAn externalId that does not exist fails that record (NONEXISTENT_EXTERNAL_ID); use upsert to create it."
+    )]
+    Update {
+        record_type: String,
+        #[arg(long)]
+        data: String,
+        #[command(flatten)]
+        run: BatchRunArgs,
+    },
+    /// Create or update by external id (PUT); each item needs "externalId"
+    #[command(
+        after_help = "Example: netsuite-cli batch upsert customer --data '[{\"externalId\":\"ACME-1\",\"companyName\":\"Acme\"}]'"
+    )]
+    Upsert {
+        record_type: String,
+        #[arg(long)]
+        data: String,
+        #[command(flatten)]
+        run: BatchRunArgs,
+    },
+    /// Delete records by id (eid:<externalId> accepted)
+    #[command(
+        after_help = "Example: netsuite-cli batch delete customer --ids 101,102,eid:ACME-7\n\n--ids: separated by commas, spaces, or newlines, or a JSON array; inline, @file, or - for stdin."
+    )]
+    Delete {
+        record_type: String,
+        #[arg(long)]
+        ids: String,
+        #[command(flatten)]
+        run: BatchRunArgs,
+    },
+    /// Resume (or re-read the result of) a batch run by its run id
+    #[command(after_help = "Example: netsuite-cli batch wait b1a2b3c4d --timeout 90s")]
+    Wait {
+        run_id: String,
+        /// Stop driving after this long (90, 90s, 5m, 1h); exit 6 if records are still pending
+        #[arg(long)]
+        timeout: Option<String>,
+        /// Override the run's saved --concurrency
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=10))]
+        concurrency: Option<u64>,
+        /// Write every record's outcome as JSON Lines to this file
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Live human-readable progress of a batch run (reads local state only; no API calls)
+    #[command(
+        after_help = "Example: netsuite-cli batch watch b1a2b3c4d\n\nFor people, not agents: prints a redrawn text view instead of JSON, and exits when the run completes. Run it in another terminal while an agent drives the batch."
+    )]
+    Watch { run_id: String },
+}
+
+#[derive(clap::Args)]
+#[allow(clippy::struct_excessive_bools, reason = "independent clap flags")]
+pub struct BatchRunArgs {
+    /// Max async jobs in flight, and max parallel result fetches. Keep it below the account's
+    /// concurrency limit (`system governance-limits`)
+    #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u64).range(1..=10))]
+    pub concurrency: u64,
+    /// Let NetSuite process each chunk's records in parallel (Prefer: batch-processing="parallel")
+    #[arg(long)]
+    pub parallel: bool,
+    /// Stop submitting chunks once any record fails (records in already-submitted chunks still run)
+    #[arg(long)]
+    pub fail_fast: bool,
+    /// Stop driving after this long (90, 90s, 5m, 1h) and exit 6; resume with `batch wait <runId>`
+    #[arg(long)]
+    pub timeout: Option<String>,
+    /// Submit the first chunks, print the run id, and exit 6 without waiting
+    #[arg(long, conflicts_with = "timeout")]
+    pub no_wait: bool,
+    /// Validate input and print the planned requests without sending anything
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Write every record's outcome as JSON Lines to this file
+    #[arg(long)]
+    pub output: Option<PathBuf>,
+}
+
+#[derive(Subcommand)]
 pub enum JobAction {
     #[command(
         after_help = "Examples:\n  netsuite-cli job submit POST /services/rest/record/v1/customer --data '{\"companyName\":\"Acme\"}' --idempotency-key 8f14e-uuid\n  # Batch record-collection write (<=100 records): --header sets the collection content-type, --query carries ?ids= for GET/DELETE\n  netsuite-cli job submit POST /services/rest/record/v1/customer --header 'Content-Type: application/vnd.oracle.resource+json; type=collection' --data '{\"items\":[{\"companyName\":\"A\"},{\"companyName\":\"B\"}]}'"
@@ -284,6 +398,16 @@ pub enum JobAction {
     Status { job_id: String },
     #[command(after_help = "Example: netsuite-cli job tasks 9001")]
     Tasks { job_id: String },
+    /// Poll until the job completes and print its final status
+    #[command(
+        after_help = "Example: netsuite-cli job wait 9001 --timeout 90s\nExit 6 if the job is still running at the timeout."
+    )]
+    Wait {
+        job_id: String,
+        /// Give up after this long (90, 90s, 5m, 1h)
+        #[arg(long)]
+        timeout: Option<String>,
+    },
     #[command(
         after_help = "Example: netsuite-cli job result 9001 --task 9001.1\nWithout --task, the job's tasks are listed and used only if there is exactly one."
     )]
@@ -646,12 +770,21 @@ pub async fn cli_main() -> u8 {
         Ok(cli) => cli,
         Err(clap_error) => return handle_clap_error(&clap_error),
     };
+    if let Command::Batch {
+        action: BatchAction::Watch { run_id },
+    } = &cli.command
+    {
+        return run_batch_watch(run_id).await;
+    }
     match dispatch(&cli).await {
         Ok(result) => {
             output::print_json(&result, cli.pretty);
             0
         }
         Err(error) => {
+            if let CliError::Incomplete { summary, .. } = &error {
+                output::print_json(summary, cli.pretty);
+            }
             output::print_error(&error);
             error.exit_code()
         }
@@ -719,6 +852,7 @@ async fn dispatch(cli: &Cli) -> Result<serde_json::Value, CliError> {
             )
             .await
         }
+        Command::Batch { action } => dispatch_batch(cli, action).await,
         Command::Job { action } => dispatch_job(cli, action).await,
         Command::System { action } => {
             let context = context_for(cli.account.as_deref())?;
@@ -1009,6 +1143,205 @@ async fn dispatch_restlet(
     }
 }
 
+/// `batch watch` is the one command whose stdout is human text, not JSON (like `--help`).
+async fn run_batch_watch(run_id: &str) -> u8 {
+    let watched = match JournalStore::default_store() {
+        Ok(store) => batch::render::watch(&store, run_id, std::io::stdout().is_terminal()).await,
+        Err(error) => Err(error),
+    };
+    match watched {
+        Ok(()) => 0,
+        Err(error) => {
+            output::print_error(&error);
+            error.exit_code()
+        }
+    }
+}
+
+async fn dispatch_batch(cli: &Cli, action: &BatchAction) -> Result<serde_json::Value, CliError> {
+    match action {
+        BatchAction::Create {
+            record_type,
+            data,
+            run,
+        } => start_batch_records(cli, BatchOp::Create, record_type, data, run).await,
+        BatchAction::Update {
+            record_type,
+            data,
+            run,
+        } => start_batch_records(cli, BatchOp::Update, record_type, data, run).await,
+        BatchAction::Upsert {
+            record_type,
+            data,
+            run,
+        } => start_batch_records(cli, BatchOp::Upsert, record_type, data, run).await,
+        BatchAction::Delete {
+            record_type,
+            ids,
+            run,
+        } => {
+            let ids = batch::input::parse_ids(&commands::read_text_arg(ids)?)?;
+            start_batch(cli, BatchOp::Delete, record_type, ChunkInput::Ids(ids), run).await
+        }
+        BatchAction::Wait {
+            run_id,
+            timeout,
+            concurrency,
+            output,
+        } => {
+            wait_batch(
+                cli,
+                run_id,
+                timeout.as_deref(),
+                *concurrency,
+                output.as_deref(),
+            )
+            .await
+        }
+        BatchAction::Watch { .. } => Err(CliError::Usage(
+            "batch watch prints human text and is handled before dispatch".into(),
+        )),
+    }
+}
+
+async fn start_batch_records(
+    cli: &Cli,
+    op: BatchOp,
+    record_type: &str,
+    data: &str,
+    run: &BatchRunArgs,
+) -> Result<serde_json::Value, CliError> {
+    let records = batch::input::parse_records(&commands::read_text_arg(data)?)?;
+    batch::input::validate_records(op, &records)?;
+    start_batch(cli, op, record_type, ChunkInput::Records(records), run).await
+}
+
+async fn start_batch(
+    cli: &Cli,
+    op: BatchOp,
+    record_type: &str,
+    input: ChunkInput,
+    run: &BatchRunArgs,
+) -> Result<serde_json::Value, CliError> {
+    batch::validate_record_type(record_type)?;
+    if run.dry_run {
+        return Ok(batch::plan(op, record_type, &input));
+    }
+    let deadline = if run.no_wait {
+        Some(std::time::Instant::now())
+    } else {
+        batch_deadline(run.timeout.as_deref())?
+    };
+    let context = context_for(cli.account.as_deref())?;
+    let store = JournalStore::default_store()?;
+    store.prune();
+    let concurrency = usize::try_from(run.concurrency).unwrap_or(1);
+    let mut journal = Journal::new(
+        RunSpec {
+            alias: context.alias.clone(),
+            account_id: context.account_id.clone(),
+            op,
+            record_type: record_type.to_string(),
+            parallel: run.parallel,
+            fail_fast: run.fail_fast,
+            concurrency,
+        },
+        input,
+    );
+    store.save(&journal)?;
+    // One stderr line before any waiting, so a caller killed mid-run still has the run id.
+    eprintln!(
+        "{}",
+        serde_json::json!({
+            "event": "started",
+            "runId": journal.run_id,
+            "records": journal.total(),
+            "chunks": journal.chunks.len(),
+            "journal": store.journal_path(&journal.run_id).display().to_string(),
+            "watch": batch::summary::watch_command(&journal.run_id),
+        })
+    );
+    drive_batch(
+        &context.client,
+        &mut journal,
+        &store,
+        concurrency,
+        deadline,
+        run.output.as_deref(),
+    )
+    .await
+}
+
+async fn wait_batch(
+    cli: &Cli,
+    run_id: &str,
+    timeout: Option<&str>,
+    concurrency: Option<u64>,
+    output_file: Option<&Path>,
+) -> Result<serde_json::Value, CliError> {
+    let deadline = batch_deadline(timeout)?;
+    let store = JournalStore::default_store()?;
+    let mut journal = store.load(run_id)?;
+    let finished = journal.in_flight() == 0 && (journal.halted || !journal.has_unsubmitted());
+    if finished {
+        return batch::finish(&journal, output_file);
+    }
+    // The run belongs to the account it started on, not to whatever is default now.
+    let alias = cli.account.clone().unwrap_or_else(|| journal.alias.clone());
+    let context = context_for(Some(&alias))?;
+    if context.account_id != journal.account_id {
+        return Err(CliError::Usage(format!(
+            "batch run {run_id} belongs to account {} (alias '{}'), not '{alias}'",
+            journal.account_id, journal.alias
+        )));
+    }
+    let concurrency = concurrency
+        .and_then(|value| usize::try_from(value).ok())
+        .unwrap_or(journal.concurrency);
+    drive_batch(
+        &context.client,
+        &mut journal,
+        &store,
+        concurrency,
+        deadline,
+        output_file,
+    )
+    .await
+}
+
+fn batch_deadline(timeout: Option<&str>) -> Result<Option<std::time::Instant>, CliError> {
+    Ok(timeout
+        .map(batch::parse_duration)
+        .transpose()?
+        .map(|duration| std::time::Instant::now() + duration))
+}
+
+async fn drive_batch(
+    client: &NsClient,
+    journal: &mut Journal,
+    store: &JournalStore,
+    concurrency: usize,
+    deadline: Option<std::time::Instant>,
+    output_file: Option<&Path>,
+) -> Result<serde_json::Value, CliError> {
+    let interactive = std::io::stderr().is_terminal();
+    let draw = |status: &RunStatus| {
+        eprint!("\r{}\x1b[K", batch::render::progress_line(status));
+    };
+    let options = batch::DriveOptions {
+        concurrency,
+        deadline,
+        poll_initial: batch::DEFAULT_POLL_INITIAL,
+        poll_max: batch::DEFAULT_POLL_MAX,
+        on_progress: if interactive { Some(&draw) } else { None },
+    };
+    let result = batch::drive_to_summary(client, journal, store, &options, output_file).await;
+    if interactive {
+        eprintln!();
+    }
+    result
+}
+
 async fn dispatch_job(cli: &Cli, action: &JobAction) -> Result<serde_json::Value, CliError> {
     let context = context_for(cli.account.as_deref())?;
     match action {
@@ -1036,6 +1369,14 @@ async fn dispatch_job(cli: &Cli, action: &JobAction) -> Result<serde_json::Value
         }
         JobAction::Status { job_id } => job::status(&context.client, job_id).await,
         JobAction::Tasks { job_id } => job::tasks(&context.client, job_id).await,
+        JobAction::Wait { job_id, timeout } => {
+            let deadline = timeout
+                .as_deref()
+                .map(batch::parse_duration)
+                .transpose()?
+                .map(|duration| std::time::Instant::now() + duration);
+            job::wait(&context.client, job_id, deadline).await
+        }
         JobAction::Result { job_id, task } => {
             job::result(&context.client, job_id, task.clone()).await
         }

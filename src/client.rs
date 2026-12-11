@@ -56,6 +56,40 @@ impl NsClient {
         headers: &[(&str, &str)],
         body: Option<&Value>,
     ) -> Result<NsResponse, CliError> {
+        let (response, raw) = self.send_inner(method, path, query, headers, body).await?;
+        if response.is_success() {
+            Ok(response)
+        } else {
+            Err(api_error(response.status, response.body, raw))
+        }
+    }
+
+    /// Like [`NsClient::request`], but a non-success status that remains after retries is
+    /// returned as an `Ok` response instead of an error, keeping its `Location` header (an
+    /// idempotency conflict on an async submit points at the original job there).
+    ///
+    /// # Errors
+    ///
+    /// Returns the auth and network errors [`NsClient::request`] does; never [`CliError::Api`].
+    pub async fn send(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        query: &[(&str, String)],
+        headers: &[(&str, &str)],
+        body: Option<&Value>,
+    ) -> Result<NsResponse, CliError> {
+        Ok(self.send_inner(method, path, query, headers, body).await?.0)
+    }
+
+    async fn send_inner(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        query: &[(&str, String)],
+        headers: &[(&str, &str)],
+        body: Option<&Value>,
+    ) -> Result<(NsResponse, String), CliError> {
         let url = if path.starts_with("https://") || path.starts_with("http://") {
             path.to_string()
         } else if path.starts_with('/') {
@@ -113,16 +147,33 @@ impl NsClient {
             } else {
                 serde_json::from_str(&raw).ok()
             };
-
-            if status.is_success() {
-                return Ok(NsResponse {
+            return Ok((
+                NsResponse {
                     status: status.as_u16(),
                     body: parsed,
                     location,
-                });
-            }
-            return Err(api_error(status.as_u16(), parsed, raw));
+                },
+                raw,
+            ));
         }
+    }
+}
+
+impl NsResponse {
+    #[must_use]
+    pub fn is_success(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+
+    /// Converts a non-success response into the same [`CliError::Api`] that
+    /// [`NsClient::request`] would have returned for it.
+    #[must_use]
+    pub fn into_api_error(self) -> CliError {
+        let raw = self
+            .body
+            .as_ref()
+            .map_or_else(String::new, ToString::to_string);
+        api_error(self.status, self.body, raw)
     }
 }
 

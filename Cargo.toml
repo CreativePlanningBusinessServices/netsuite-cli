@@ -40,6 +40,7 @@ self_update = { version = "0.42", default-features = false, features = [
 ] }
 quick-xml = "0.37"
 rpassword = "7"
+futures-util = "0.3"
 
 [dev-dependencies]
 wiremock = "0.6"

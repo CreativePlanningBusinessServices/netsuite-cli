@@ -1,0 +1,299 @@
+//! Human-readable progress for `batch watch` and for a batch run in an interactive terminal.
+//! Everything here reads local files only, so watching costs no NetSuite concurrency.
+
+use std::fmt::Write as _;
+use std::io::Write as _;
+use std::time::Duration;
+
+use super::journal::{JournalStore, unix_now};
+use super::summary::{RunState, RunStatus};
+use crate::error::CliError;
+
+const BAR_WIDTH: usize = 30;
+/// A driving process rewrites the status file at least every poll cycle (≤10s) plus result
+/// collection; past this, it has probably been killed.
+const STALE_AFTER_SECS: u64 = 60;
+const WATCH_INTERVAL: Duration = Duration::from_secs(1);
+
+fn processed(status: &RunStatus) -> usize {
+    status.counts.succeeded + status.counts.failed
+}
+
+fn percent(status: &RunStatus) -> usize {
+    (processed(status) * 100)
+        .checked_div(status.counts.total)
+        .unwrap_or(100)
+}
+
+fn bar(status: &RunStatus) -> String {
+    let filled = (processed(status) * BAR_WIDTH)
+        .checked_div(status.counts.total)
+        .unwrap_or(BAR_WIDTH);
+    format!("[{}{}]", "#".repeat(filled), "-".repeat(BAR_WIDTH - filled))
+}
+
+#[must_use]
+pub fn format_duration(seconds: u64) -> String {
+    if seconds >= 3600 {
+        format!("{}h{:02}m", seconds / 3600, (seconds % 3600) / 60)
+    } else if seconds >= 60 {
+        format!("{}m{:02}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{seconds}s")
+    }
+}
+
+fn eta(status: &RunStatus, now: u64) -> Option<String> {
+    let done = processed(status) as u64;
+    let remaining = status.counts.pending as u64;
+    let elapsed = now.saturating_sub(status.started_at);
+    if done == 0 || remaining == 0 || status.state != RunState::Running {
+        return None;
+    }
+    Some(format_duration(elapsed * remaining / done))
+}
+
+/// One line for the stderr of an interactive `batch` run, redrawn in place with `\r`.
+#[must_use]
+pub fn progress_line(status: &RunStatus) -> String {
+    let now = unix_now();
+    let mut line = format!(
+        "{} {} {:>3}%  {}/{}  ok {}  failed {}  jobs {}  {}",
+        status.run_id,
+        bar(status),
+        percent(status),
+        processed(status),
+        status.counts.total,
+        status.counts.succeeded,
+        status.counts.failed,
+        status.running_jobs.len(),
+        format_duration(now.saturating_sub(status.started_at)),
+    );
+    if let Some(eta) = eta(status, now) {
+        let _ = write!(line, "  eta ~{eta}");
+    }
+    line
+}
+
+/// The multi-line `batch watch` view.
+#[must_use]
+pub fn dashboard(status: &RunStatus, now: u64) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "batch {}  {} {}  (account {})",
+        status.run_id,
+        status.op.as_str(),
+        status.record_type,
+        status.alias
+    );
+    let _ = writeln!(
+        out,
+        "{} {:>3}%  {}/{} processed",
+        bar(status),
+        percent(status),
+        processed(status),
+        status.counts.total
+    );
+    let _ = write!(
+        out,
+        "ok {}   failed {}   pending {}   elapsed {}",
+        status.counts.succeeded,
+        status.counts.failed,
+        status.counts.pending,
+        format_duration(now.saturating_sub(status.started_at))
+    );
+    if let Some(eta) = eta(status, now) {
+        let _ = write!(out, "   eta ~{eta}");
+    }
+    out.push('\n');
+    let queued = status
+        .chunks_total
+        .saturating_sub(status.chunks_done + status.running_jobs.len());
+    let _ = write!(
+        out,
+        "chunks: {} done, {} running",
+        status.chunks_done,
+        status.running_jobs.len()
+    );
+    if !status.running_jobs.is_empty() {
+        let _ = write!(out, " (jobs {})", status.running_jobs.join(", "));
+    }
+    let _ = writeln!(out, ", {queued} queued");
+    if !status.recent_failures.is_empty() {
+        out.push_str("recent failures:\n");
+        let column = |text: Option<&str>| text.unwrap_or("-").chars().count();
+        let ref_width = status
+            .recent_failures
+            .iter()
+            .map(|failure| column(failure.item_ref.as_deref()))
+            .max()
+            .unwrap_or(1);
+        let code_width = status
+            .recent_failures
+            .iter()
+            .map(|failure| column(failure.code.as_deref()))
+            .max()
+            .unwrap_or(1);
+        for failure in &status.recent_failures {
+            let _ = writeln!(
+                out,
+                "  #{:<6} {:<ref_width$}  {:<code_width$}  {}",
+                failure.index,
+                failure.item_ref.as_deref().unwrap_or("-"),
+                failure.code.as_deref().unwrap_or("-"),
+                truncate(&failure.detail, 80)
+            );
+        }
+    }
+    let _ = writeln!(out, "{}", state_line(status, now));
+    out
+}
+
+fn state_line(status: &RunStatus, now: u64) -> String {
+    let age = now.saturating_sub(status.updated_at);
+    match status.state {
+        RunState::Completed => format!(
+            "completed: {} ok, {} failed",
+            status.counts.succeeded, status.counts.failed
+        ),
+        RunState::Stopped => format!(
+            "stopped by --fail-fast: {} failed, {} not submitted",
+            status.counts.failed, status.counts.pending
+        ),
+        RunState::Running if age > STALE_AFTER_SECS => format!(
+            "no update for {}; the driving process may have died. Resume: netsuite-cli batch wait {}",
+            format_duration(age),
+            status.run_id
+        ),
+        RunState::Running => format!("running (updated {age}s ago)"),
+        RunState::Pending => format!(
+            "paused: jobs continue in NetSuite but nothing is collecting results. Resume: netsuite-cli batch wait {}",
+            status.run_id
+        ),
+    }
+}
+
+fn truncate(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_string()
+    } else {
+        let kept: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{kept}…")
+    }
+}
+
+/// Redraws the run's status until it completes or stops. A paused run (between `batch wait`
+/// calls) keeps being watched, since an agent usually resumes it shortly. On a terminal the
+/// screen is redrawn in place; otherwise a new view is printed only when something changes.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if the run has no status file.
+pub async fn watch(store: &JournalStore, run_id: &str, interactive: bool) -> Result<(), CliError> {
+    let mut last_view = String::new();
+    loop {
+        let status = store.load_status(run_id)?;
+        let now = unix_now();
+        let view = dashboard(&status, now);
+        // Compare without the clock-driven parts so a piped watch prints only real changes.
+        let changed = strip_clock(&view) != strip_clock(&last_view);
+        let mut stdout = std::io::stdout().lock();
+        if interactive {
+            let _ = write!(stdout, "\x1b[H\x1b[2J{view}");
+        } else if changed {
+            let _ = writeln!(stdout, "{view}");
+        }
+        let _ = stdout.flush();
+        drop(stdout);
+        last_view = view;
+        if matches!(status.state, RunState::Completed | RunState::Stopped) {
+            return Ok(());
+        }
+        tokio::time::sleep(WATCH_INTERVAL).await;
+    }
+}
+
+fn strip_clock(view: &str) -> String {
+    view.lines()
+        .filter(|line| {
+            !line.starts_with("ok ")
+                && !line.starts_with("running (updated")
+                && !line.starts_with("no update for")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::journal::BatchOp;
+    use super::super::summary::{Counts, Failure};
+    use super::*;
+
+    fn status(state: RunState, succeeded: usize, failed: usize, total: usize) -> RunStatus {
+        RunStatus {
+            run_id: "b1234abcd".into(),
+            op: BatchOp::Create,
+            record_type: "customer".into(),
+            alias: "dev".into(),
+            state,
+            counts: Counts {
+                total,
+                succeeded,
+                failed,
+                pending: total - succeeded - failed,
+            },
+            chunks_total: 3,
+            chunks_done: 1,
+            running_jobs: vec!["5101".into()],
+            started_at: 1_000,
+            updated_at: 1_100,
+            driver_active: state == RunState::Running,
+            recent_failures: vec![Failure {
+                index: 17,
+                item_ref: Some("eid:ACME-17".into()),
+                status: 400,
+                code: Some("INVALID_VALUE".into()),
+                detail: "Unable to parse value".into(),
+            }],
+        }
+    }
+
+    #[test]
+    fn dashboard_shows_counts_jobs_failures_and_eta() {
+        let view = dashboard(&status(RunState::Running, 90, 10, 250), 1_100);
+        assert!(view.contains(" 40%  100/250 processed"), "{view}");
+        assert!(
+            view.contains("ok 90   failed 10   pending 150   elapsed 1m40s   eta ~2m30s"),
+            "{view}"
+        );
+        assert!(
+            view.contains("chunks: 1 done, 1 running (jobs 5101), 1 queued"),
+            "{view}"
+        );
+        assert!(
+            view.contains("#17     eid:ACME-17  INVALID_VALUE"),
+            "{view}"
+        );
+        assert!(view.contains("running (updated 0s ago)"), "{view}");
+    }
+
+    #[test]
+    fn dashboard_flags_a_stale_driver_and_a_paused_run() {
+        let stale = dashboard(&status(RunState::Running, 0, 0, 10), 1_100 + 120);
+        assert!(
+            stale.contains("may have died. Resume: netsuite-cli batch wait b1234abcd"),
+            "{stale}"
+        );
+        let paused = dashboard(&status(RunState::Pending, 0, 0, 10), 1_100);
+        assert!(paused.contains("paused"), "{paused}");
+    }
+
+    #[test]
+    fn durations_render_compactly() {
+        assert_eq!(format_duration(5), "5s");
+        assert_eq!(format_duration(125), "2m05s");
+        assert_eq!(format_duration(3_725), "1h02m");
+    }
+}

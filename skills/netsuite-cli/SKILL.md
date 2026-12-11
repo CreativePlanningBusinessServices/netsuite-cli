@@ -1,6 +1,6 @@
 ---
 name: netsuite-cli
-description: Use when a task needs NetSuite data or metadata from the command line — reading or writing records, running SuiteQL queries, running a saved search, discovering record schemas, calling RESTlets, or driving async REST jobs. Covers picking the right subcommand, bootstrapping an account, workflow recipes, and triaging errors by exit code.
+description: Use when a task needs NetSuite data or metadata from the command line — reading or writing records (including bulk create/update/upsert/delete of many records), running SuiteQL queries, running a saved search, discovering record schemas, calling RESTlets, or driving async REST jobs. Covers picking the right subcommand, bootstrapping an account, workflow recipes, and triaging errors by exit code.
 ---
 
 # netsuite-cli
@@ -19,7 +19,8 @@ and the repo README.
 | Query, aggregate, filter, join | `suiteql "SELECT ..."` |
 | Run an existing saved search | `saved-search run <id> --type <recordtype>` (SOAP — see the borrowed-time gotcha below) |
 | Unknown record type or field names | `describe --list`, then `describe <type>` |
-| Create / update / delete a record | `record create` / `record update` / `record delete` |
+| Create / update / delete ONE record (or a handful) | `record create` / `record update` / `record delete` |
+| **Create / update / upsert / delete MORE than ~5 records** | **`batch create\|update\|upsert\|delete`** — always; never loop `record` commands (see **Batch** below) |
 | Upsert keyed on your own id | `record upsert <type> <externalId>` |
 | Turn one record into another (SO→invoice, order→fulfillment) | `record transform <srcType> <srcId> <targetType>` |
 | Preview defaulted fields, write nothing | `record create-form <type>` / `record edit-form <type> <id>` / `record transform ... --form` |
@@ -27,8 +28,7 @@ and the repo README.
 | Link/unlink a contact or file | `record attach` / `record detach` |
 | Server clock / concurrency limits | `system server-time` / `system governance-limits` |
 | An endpoint the CLI lacks | `raw <METHOD> /services/rest/...` |
-| Long-running request | `job submit <METHOD> <path>` → `job status <id>` → `job result <id>` |
-| Bulk create/update/delete (≤100 records) | `raw` batch collection — see **Batch** below (NOT `job submit`) |
+| Long-running request | `job submit <METHOD> <path>` → `job wait <id> --timeout 90s` → `job result <id>` |
 | Deployed RESTlet script | `restlet call --script <N> --deploy <N> --method <M>` (`--data` takes inline JSON, `@file.json`, or `-`) |
 
 ## Bootstrap (once per machine + account)
@@ -130,39 +130,62 @@ have that pair, answer `N`; everything except `saved-search run` works without i
   `suiteql` — it's easier to iterate on, and it rides REST rather than the sunsetting SOAP stack
   (see the borrowed-time gotcha below).
 
-## Batch / bulk (record collections)
+## Batch: always use it for multi-record writes
 
-NetSuite REST **does** support batch ops (verified end-to-end 2026-07-11). Reach
-for them at hundreds–thousands of records; for a few dozen, a `record
-update`/`create` loop is simpler and gives per-record confirmation. Endpoint
-`/services/rest/record/v1/<type>`, **≤100 records/request, always async**.
-
-Drive them with **`raw`, not `job submit`** — `job submit` auto-adds `Prefer:
-respond-async` but takes no `--header`/`--query` and forces
-`application/json`, so a collection body returns `400 INVALID_CONTENT`
-(confirmed). `raw` lets you set both headers and `?ids=`.
+**If a task writes more than ~5 records, use `batch`. Do not loop `record create/update/delete`,
+and do not run `record` commands in parallel.** Every `record` call holds one of the account's
+REST concurrency slots, and some accounts have only 5 (`system governance-limits`). A loop or a
+parallel fan-out uses them all up. Then the user's integrations, scripts and colleagues get
+`429`/concurrency errors. `batch` sends ≤100 records per async job and keeps at most
+`--concurrency` jobs in flight (default 2), so the rest of the account keeps working.
 
 ```bash
-# CREATE/UPDATE — PATCH updates need `id` inside each item; both headers required
-netsuite-cli raw POST /services/rest/record/v1/<type> \
-  --header 'Prefer: respond-async' \
-  --header 'Content-Type: application/vnd.oracle.resource+json; type=collection' \
-  --data '{"items":[{"name":"A"},{"name":"B"}]}'
-# → {"location":".../async/v1/job/<N>","status":202}
-
-# RETRIEVE / DELETE — no content-type, just the async Prefer header + ?ids=
-netsuite-cli raw GET    /services/rest/record/v1/<type> --query expandRecords=true --query ids=1,2,3 --header 'Prefer: respond-async'
-netsuite-cli raw DELETE /services/rest/record/v1/<type> --query ids=1,2 --header 'Prefer: respond-async'
-
-# Track + collect: job status <N> (→ progress: succeeded), job tasks <N> (task links),
-# then per task: raw GET /services/rest/async/v1/job/<N>/task/<T>/result  (has the record id/outcome)
+# Input: JSON array, {"items":[...]}, or JSON Lines; inline, @file, or - (stdin)
+netsuite-cli batch create <type> --data @records.jsonl --timeout 90s
+netsuite-cli batch update <type> --data '[{"id":42,"email":"a@b.co"},{"externalId":"X-1","phone":"555"}]' --timeout 90s
+netsuite-cli batch upsert <type> --data @rows.json --timeout 90s        # every item needs externalId
+netsuite-cli batch delete <type> --ids 101,102,eid:X-7 --timeout 90s    # or --ids @ids.txt / --ids -
+netsuite-cli batch create <type> --data @records.jsonl --dry-run        # validate + plan, sends nothing
 ```
 
-- The collection **content-type override works** because the CLI applies
-  `--header` before serializing (`.json()` only adds `application/json` if
-  Content-Type is unset) — don't "simplify" it away.
-- **Batch still fires per-record UserEvents** — bundling saves HTTP round-trips,
-  not server-side script runs; it does not skip afterSubmit logic.
+**Always pass `--timeout` shorter than your tool-call limit** (for example `90s` under a 2-minute
+Bash timeout). If the run isn't finished by then, the CLI exits **6** with
+`"state":"pending"` and `"next":"netsuite-cli batch wait <runId>"`. Run that `next` command again
+(with `--timeout`) until the exit code isn't 6. The jobs keep running in NetSuite between calls.
+If the process is killed, the `{"event":"started","runId":…}` line on stderr still has the run id,
+and `batch wait` resumes from the journal without resubmitting anything.
+
+**Tell the user how to watch:** right after starting a batch, give the user the `watch` command
+from the started event or the summary, ready to paste into another terminal:
+`netsuite-cli batch watch <runId>`. It shows a live progress bar, counts, ETA and recent
+failures, and it reads only local state, so it costs no API concurrency.
+
+Reading the result (stdout, also on exit 5/6):
+- `state`: `completed` | `pending` (resume with `next`) | `stopped` (`--fail-fast` hit a failure).
+- `succeeded`/`failed`/`pending`/`total`.
+- `ids`: the new or updated record id for each item, in input order (`null` = failed). Use them
+  for the next step instead of re-querying. Omitted for delete and runs over 500 records; for
+  those, add `--output results.jsonl` (one JSON line per record).
+- `failures[]`: `{index, ref, status, code, detail}`, where `index` is the item's position in your
+  input. Fix those items, then re-run `batch` with only them. Don't resubmit the whole input:
+  creates would be duplicated.
+- Exit `0` = all succeeded, `5` = some failed, `6` = still pending.
+
+Behavior to keep in mind:
+- `update` = PATCH: each item needs `id` or `externalId`, and an unknown `externalId` **fails**
+  (`NONEXISTENT_EXTERNAL_ID`) rather than creating a record. Use `upsert` (PUT, `externalId`
+  required) to create-or-update.
+- Unknown field names are silently ignored by NetSuite (`propertyNameValidation: WARNING`). A
+  typo'd field "succeeds" without changing anything, so check field names with `describe <type>`
+  first.
+- `--fail-fast` stops between chunks only. NetSuite finishes every record in an already-submitted
+  chunk even after one fails.
+- `--parallel` lets NetSuite process each chunk's records in parallel, which is faster for
+  independent records. Leave it off when order matters.
+- Keep the default `--concurrency 2` unless the user asks for more. Never set it at or above
+  `accountUnallocatedConcurrencyLimit`.
+- Batches still fire each record's user event scripts. Batching saves HTTP round-trips and
+  concurrency, not server-side script runs.
 
 ## Errors: exit code → action
 
@@ -172,11 +195,13 @@ netsuite-cli raw DELETE /services/rest/record/v1/<type> --query ids=1,2 --header
 | 2 | usage | Re-run with `--help`; the examples are exact |
 | 3 | auth | M2M: credentials wrong/revoked/expired → rotate via `account cert generate` + `account cert upload` (over an auth-code login), then re-run `account add --flow m2m` with the new certificateId. Auth-code: refresh token expired → re-run `account add <alias> --flow auth-code ...`. `saved-search run`: message mentions "SOAP token" → run `account soap-auth <alias>` (interactive; needs the integration record's TBA consumer key/secret — see README "Saved searches (SOAP)") |
 | 4 | network | Retries with backoff (429/5xx) already happened — the failure is real. Exception: `saved-search run`'s SOAP client has no retry loop, so a transient network/5xx there is unretried — safe to retry the command yourself |
+| 5 | partial | `batch` finished but some records failed: stdout has the summary; fix the items in `failures[]` and re-run only those |
+| 6 | pending | `batch`/`job wait` hit `--timeout`: run the summary's `next` command (`batch wait <runId> --timeout 90s`) until it isn't 6 |
 
 ## Gotchas
 
 - stdout is ALWAYS machine JSON; `--pretty` is for humans. Only `--help` /
-  `--version` print human text.
+  `--version` and `batch watch` (a human's live view; don't run it yourself) print human text.
 - Windows: use EC P-256 keys — RSA PEMs exceed the Windows credential store
   size limit and `account add` will reject them.
 - `raw GET /services/rest/record/v1/metadata-catalog --query select=<type>`
