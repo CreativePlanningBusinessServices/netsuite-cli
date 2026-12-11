@@ -516,8 +516,10 @@ $ echo $?
 
 `--data`/`--ids` take the value inline, from `@file`, or from `-` (stdin).
 
-- **Result:** `ids` lists record ids in input order (`null` means failed), so you can chain the next
-  step without re-querying. It is left out for delete and for runs over 500 records. `failures`
+- **Result:** `ids` lists record ids in input order, so you can chain the next step without
+  re-querying. `null` means the record has no id: it failed, hasn't finished or been submitted yet
+  (`pending`, or `--fail-fast` stopped the run), or NetSuite returned none. `failures[].index`
+  says which ones failed. `ids` is left out for delete and for runs over 500 records. `failures`
   shows up to 50 entries. `--output results.jsonl` writes every record's outcome, one line each.
 - **Exit codes:** `0` means every record succeeded; `5` means some failed (summary on stdout);
   `6` means records are still pending.
@@ -527,7 +529,9 @@ $ echo $?
   and returns immediately.
 - **Resumable:** every state change is written to a journal (under the platform data dir, in
   `batch/`). If the process is killed, `batch wait <runId>` continues where it stopped. Each
-  chunk resends its own idempotency key, so a chunk is never submitted twice.
+  chunk resends its own idempotency key, so a chunk is never submitted twice. Only one process
+  drives a run at a time: a `batch wait` on a run that is still being driven exits with a usage
+  error (exit 2) and points at `batch watch`.
 - **Other flags:** `--parallel` asks NetSuite to process a chunk's records in parallel.
   `--fail-fast` stops submitting new chunks after the first failure. `--dry-run` validates the
   input and prints the planned requests without sending anything.

@@ -12,6 +12,9 @@ pub const JOURNAL_VERSION: u32 = 1;
 pub const CHUNK_SIZE: usize = 100;
 /// Journals of runs untouched for this long are pruned when a new run starts.
 const PRUNE_AFTER: Duration = Duration::from_hours(30 * 24);
+/// Extra tries, `LOCK_RETRY_DELAY` apart, before a held run lock is reported as taken.
+const LOCK_ATTEMPTS: u32 = 5;
+const LOCK_RETRY_DELAY: Duration = Duration::from_millis(50);
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -255,6 +258,23 @@ pub fn unix_now() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
+/// What a run's lock says about its driver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriverState {
+    /// A process holds the lock and is driving the run.
+    Alive,
+    /// Nobody holds the lock: no process is driving the run.
+    Gone,
+    /// No lock file (a run started by an older version) or it can't be read.
+    Unknown,
+}
+
+/// Holds a run's driver lock (see [`JournalStore::lock`]); dropping it releases the lock.
+#[derive(Debug)]
+pub struct RunLock {
+    _file: std::fs::File,
+}
+
 /// Reads and writes `<run_id>.json` (the journal) and `<run_id>.status.json` (the small snapshot
 /// `batch watch` polls) under one directory.
 pub struct JournalStore {
@@ -350,6 +370,76 @@ impl JournalStore {
         })
     }
 
+    #[must_use]
+    pub fn lock_path(&self, run_id: &str) -> PathBuf {
+        self.dir.join(format!("{run_id}.lock"))
+    }
+
+    /// Takes the run's exclusive driver lock, held until the returned guard drops. Each driver
+    /// keeps its own copy of the journal, so a second one would resubmit chunks the first already
+    /// submitted; this refuses it instead. The OS releases the lock when the process dies.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError::Usage`] if `run_id` is malformed, has no journal, the lock file cannot
+    /// be opened, or another process holds the lock.
+    pub fn lock(&self, run_id: &str) -> Result<RunLock, CliError> {
+        validate_run_id(run_id)?;
+        if !self.journal_path(run_id).exists() {
+            return Err(CliError::Usage(format!("no batch run '{run_id}'")));
+        }
+        let path = self.lock_path(run_id);
+        let file = std::fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(|io_error| {
+                CliError::Usage(format!("cannot open {}: {io_error}", path.display()))
+            })?;
+        // `batch watch` holds a shared lock for an instant while probing (see `driver_state`);
+        // a few short retries keep that from ever refusing a real driver.
+        let mut attempts = 0;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(RunLock { _file: file }),
+                Err(std::fs::TryLockError::WouldBlock) if attempts < LOCK_ATTEMPTS => {
+                    attempts += 1;
+                    std::thread::sleep(LOCK_RETRY_DELAY);
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Err(CliError::Usage(format!(
+                        "batch run {run_id} is already being driven by another process; follow it with: {}",
+                        super::summary::watch_command(run_id)
+                    )));
+                }
+                Err(std::fs::TryLockError::Error(io_error)) => {
+                    return Err(CliError::Usage(format!(
+                        "cannot lock {}: {io_error}",
+                        path.display()
+                    )));
+                }
+            }
+        }
+    }
+
+    /// Whether a process is driving the run right now, read from its lock without disturbing a
+    /// driver for more than an instant.
+    #[must_use]
+    pub fn driver_state(&self, run_id: &str) -> DriverState {
+        if validate_run_id(run_id).is_err() {
+            return DriverState::Unknown;
+        }
+        let Ok(file) = std::fs::File::open(self.lock_path(run_id)) else {
+            return DriverState::Unknown;
+        };
+        match file.try_lock_shared() {
+            Ok(()) => DriverState::Gone,
+            Err(std::fs::TryLockError::WouldBlock) => DriverState::Alive,
+            Err(std::fs::TryLockError::Error(_)) => DriverState::Unknown,
+        }
+    }
+
     /// Removes journal and status files not modified in 30 days. Best effort: errors are ignored.
     pub fn prune(&self) {
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
@@ -372,8 +462,8 @@ impl JournalStore {
         std::fs::create_dir_all(&self.dir).map_err(|io_error| {
             CliError::Usage(format!("cannot create {}: {io_error}", self.dir.display()))
         })?;
-        // Per-process temp name: two drivers of one run (a `batch wait` beside the original)
-        // must not rename each other's temp file away and fail with ENOENT.
+        // Per-process temp name: the driver lock keeps journal writers to one per run, but a
+        // stray temp file from another process must never be renamed away under this one.
         let temp_path = path.with_extension(format!("{}.tmp", std::process::id()));
         std::fs::write(&temp_path, text)
             .and_then(|()| std::fs::rename(&temp_path, path))
@@ -456,6 +546,43 @@ mod tests {
         let loaded = store.load(&journal.run_id).unwrap();
         assert_eq!(loaded.chunks[0].input, journal.chunks[0].input);
         assert_eq!(loaded.op, BatchOp::Create);
+    }
+
+    #[test]
+    fn only_one_driver_holds_a_run_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JournalStore::new(dir.path().to_path_buf());
+        let journal = Journal::new(spec(), ChunkInput::Ids(vec!["1".into()]));
+        store.save(&journal).unwrap();
+        let held = store.lock(&journal.run_id).unwrap();
+        let refused = store.lock(&journal.run_id).unwrap_err();
+        assert!(
+            matches!(&refused, CliError::Usage(message) if message.contains("already being driven")),
+            "{refused:?}"
+        );
+        drop(held);
+        store.lock(&journal.run_id).unwrap();
+    }
+
+    #[test]
+    fn driver_state_follows_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JournalStore::new(dir.path().to_path_buf());
+        let journal = Journal::new(spec(), ChunkInput::Ids(vec!["1".into()]));
+        store.save(&journal).unwrap();
+        assert_eq!(store.driver_state(&journal.run_id), DriverState::Unknown);
+        let held = store.lock(&journal.run_id).unwrap();
+        assert_eq!(store.driver_state(&journal.run_id), DriverState::Alive);
+        drop(held);
+        assert_eq!(store.driver_state(&journal.run_id), DriverState::Gone);
+    }
+
+    #[test]
+    fn lock_refuses_an_unknown_run_without_creating_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JournalStore::new(dir.path().to_path_buf());
+        assert!(matches!(store.lock("b00000000"), Err(CliError::Usage(_))));
+        assert!(!store.lock_path("b00000000").exists());
     }
 
     #[test]

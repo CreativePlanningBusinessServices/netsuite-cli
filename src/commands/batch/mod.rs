@@ -513,8 +513,10 @@ async fn collect_chunk(
         .buffered(concurrency)
         .collect()
         .await;
+    // Fail before touching the chunk, so an error leaves its collected outcomes in place.
+    let fetched = fetched.into_iter().collect::<Result<Vec<_>, _>>()?;
     let mut outcomes = std::mem::take(&mut chunk.outcomes);
-    outcomes.extend(fetched.into_iter().collect::<Result<Vec<_>, _>>()?);
+    outcomes.extend(fetched);
     let expected = chunk.input.len();
     if outcomes.len() != expected {
         let detail = format!(

@@ -5,13 +5,13 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::time::Duration;
 
-use super::journal::{JournalStore, unix_now};
+use super::journal::{DriverState, JournalStore, unix_now};
 use super::summary::{self, RunState, RunStatus};
 use crate::error::CliError;
 
 const BAR_WIDTH: usize = 30;
-/// A driving process rewrites the status file at least every poll cycle (≤10s) plus result
-/// collection; past this, it has probably been killed.
+/// For runs without a lock file (started by an older version), the only sign of a dead driver is
+/// a status file this old.
 const STALE_AFTER_SECS: u64 = 60;
 const WATCH_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -98,9 +98,9 @@ pub fn progress_line(status: &RunStatus) -> String {
     line
 }
 
-/// The multi-line `batch watch` view.
+/// The multi-line `batch watch` view. `driver` is only consulted while the status says running.
 #[must_use]
-pub fn dashboard(status: &RunStatus, now: u64) -> String {
+pub fn dashboard(status: &RunStatus, now: u64, driver: DriverState) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -171,11 +171,11 @@ pub fn dashboard(status: &RunStatus, now: u64) -> String {
             );
         }
     }
-    let _ = writeln!(out, "{}", state_line(status, now));
+    let _ = writeln!(out, "{}", state_line(status, now, driver));
     out
 }
 
-fn state_line(status: &RunStatus, now: u64) -> String {
+fn state_line(status: &RunStatus, now: u64, driver: DriverState) -> String {
     let age = now.saturating_sub(status.updated_at);
     match status.state {
         RunState::Completed => format!(
@@ -186,7 +186,11 @@ fn state_line(status: &RunStatus, now: u64) -> String {
             "stopped by --fail-fast: {} failed, {} not submitted",
             status.counts.failed, status.counts.pending
         ),
-        RunState::Running if age > STALE_AFTER_SECS => format!(
+        RunState::Running if driver == DriverState::Gone => format!(
+            "the driving process has exited. Resume: netsuite-cli batch wait {}",
+            status.run_id
+        ),
+        RunState::Running if driver == DriverState::Unknown && age > STALE_AFTER_SECS => format!(
             "no update for {}; the driving process may have died. Resume: netsuite-cli batch wait {}",
             format_duration(age),
             status.run_id
@@ -218,9 +222,9 @@ fn truncate(text: &str, max_chars: usize) -> String {
 pub async fn watch(store: &JournalStore, run_id: &str, interactive: bool) -> Result<(), CliError> {
     let mut last_view = String::new();
     loop {
-        let status = load_status_or_journal(store, run_id)?;
+        let (status, driver) = load_with_driver(store, run_id)?;
         let now = unix_now();
-        let view = dashboard(&status, now);
+        let view = dashboard(&status, now, driver);
         // Compare without the clock-driven parts so a piped watch prints only real changes.
         let changed = strip_clock(&view) != strip_clock(&last_view);
         let mut stdout = std::io::stdout().lock();
@@ -236,6 +240,23 @@ pub async fn watch(store: &JournalStore, run_id: &str, interactive: bool) -> Res
             return Ok(());
         }
         tokio::time::sleep(WATCH_INTERVAL).await;
+    }
+}
+
+/// The status and, while it says running, whether a driver still holds the run's lock. A driver
+/// writes its final status before releasing the lock, so after finding the lock free the status
+/// is read again: a run that finished in between then shows as finished, not as a dead driver.
+fn load_with_driver(
+    store: &JournalStore,
+    run_id: &str,
+) -> Result<(RunStatus, DriverState), CliError> {
+    let status = load_status_or_journal(store, run_id)?;
+    if status.state != RunState::Running {
+        return Ok((status, DriverState::Unknown));
+    }
+    match store.driver_state(run_id) {
+        DriverState::Gone => Ok((load_status_or_journal(store, run_id)?, DriverState::Gone)),
+        driver => Ok((status, driver)),
     }
 }
 
@@ -307,7 +328,11 @@ mod tests {
 
     #[test]
     fn dashboard_shows_counts_jobs_failures_and_eta() {
-        let view = dashboard(&status(RunState::Running, 90, 10, 250), 1_100);
+        let view = dashboard(
+            &status(RunState::Running, 90, 10, 250),
+            1_100,
+            DriverState::Alive,
+        );
         assert!(view.contains(" 40%  100/250 records processed"), "{view}");
         assert!(
             view.contains("ok 90   failed 10   pending 150   elapsed 1m40s   eta ~2m30s"),
@@ -326,7 +351,11 @@ mod tests {
 
     #[test]
     fn without_detailed_progress_the_bar_counts_chunks() {
-        let view = dashboard(&chunked(RunState::Running, 90, 10, 250), 1_100);
+        let view = dashboard(
+            &chunked(RunState::Running, 90, 10, 250),
+            1_100,
+            DriverState::Alive,
+        );
         assert!(view.contains(" 33%  1/3 chunks processed"), "{view}");
         assert!(view.contains("elapsed 1m40s   eta ~3m20s"), "{view}");
         let line = progress_line(&chunked(RunState::Running, 90, 10, 250));
@@ -337,13 +366,30 @@ mod tests {
     }
 
     #[test]
-    fn dashboard_flags_a_stale_driver_and_a_paused_run() {
-        let stale = dashboard(&status(RunState::Running, 0, 0, 10), 1_100 + 120);
+    fn dashboard_flags_a_dead_driver_and_a_paused_run() {
+        let running = status(RunState::Running, 0, 0, 10);
+        // A held lock means the driver is alive, however long since its last status write.
+        let slow = dashboard(&running, 1_100 + 600, DriverState::Alive);
+        assert!(slow.contains("running (updated 600s ago)"), "{slow}");
+        // A free lock means the driver is gone, right away.
+        let gone = dashboard(&running, 1_100, DriverState::Gone);
+        assert!(
+            gone.contains("has exited. Resume: netsuite-cli batch wait b1234abcd"),
+            "{gone}"
+        );
+        // No lock file (an older run): fall back to the status file's age.
+        let fresh = dashboard(&running, 1_100 + 30, DriverState::Unknown);
+        assert!(fresh.contains("running (updated 30s ago)"), "{fresh}");
+        let stale = dashboard(&running, 1_100 + 120, DriverState::Unknown);
         assert!(
             stale.contains("may have died. Resume: netsuite-cli batch wait b1234abcd"),
             "{stale}"
         );
-        let paused = dashboard(&status(RunState::Pending, 0, 0, 10), 1_100);
+        let paused = dashboard(
+            &status(RunState::Pending, 0, 0, 10),
+            1_100,
+            DriverState::Unknown,
+        );
         assert!(paused.contains("paused"), "{paused}");
     }
 
@@ -371,6 +417,15 @@ mod tests {
         assert_eq!(status.counts.pending, 150);
         assert_eq!(status.chunks_total, 2);
         assert_eq!(status.updated_at, journal.created_at);
+
+        let (_, unlocked) = load_with_driver(&store, &journal.run_id).unwrap();
+        assert_eq!(unlocked, DriverState::Unknown);
+        let held = store.lock(&journal.run_id).unwrap();
+        let (_, driving) = load_with_driver(&store, &journal.run_id).unwrap();
+        assert_eq!(driving, DriverState::Alive);
+        drop(held);
+        let (_, gone) = load_with_driver(&store, &journal.run_id).unwrap();
+        assert_eq!(gone, DriverState::Gone);
 
         let missing = load_status_or_journal(&store, "b00000000").unwrap_err();
         assert!(

@@ -1259,6 +1259,8 @@ async fn start_batch(
         input,
     );
     store.save(&journal)?;
+    // Locked before the run id is printed, so a `batch wait` started from it can't drive too.
+    let _lock = store.lock(&journal.run_id)?;
     // The status file exists before the watch command is printed, so watching never races it.
     store.save_status(&batch::summary::status(&journal, true))?;
     // One stderr line before any waiting, so a caller killed mid-run still has the run id.
@@ -1294,10 +1296,15 @@ async fn wait_batch(
 ) -> Result<serde_json::Value, CliError> {
     let deadline = batch_deadline(timeout)?;
     let store = JournalStore::default_store()?;
+    // Lock before loading: the journal read must be the last driver's final save.
+    let _lock = store.lock(run_id)?;
     let mut journal = store.load(run_id)?;
     journal.detailed_progress |= detailed_progress;
     let finished = journal.in_flight() == 0 && (journal.halted || !journal.has_unsubmitted());
     if finished {
+        // A driver killed between its last journal and status writes left `running` behind;
+        // without this, `batch watch` would keep telling the user to run this very command.
+        store.save_status(&batch::summary::status(&journal, false))?;
         return batch::finish(&journal, output_file);
     }
     // The run belongs to the account it started on, not to whatever is default now.

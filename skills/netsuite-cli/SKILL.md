@@ -162,14 +162,17 @@ Then run `netsuite-cli batch wait <runId> --timeout 90s`, with `--timeout` short
 tool-call limit (for example `90s` under a 2-minute Bash timeout). While the exit code is 6, run
 the summary's `next` command again **with `--timeout 90s` added** (`next` has no timeout, so
 without it the call waits for the whole run). The jobs keep running in NetSuite between calls. If the
-process is killed, `batch wait` resumes from the journal without resubmitting anything.
+process is killed, `batch wait` resumes from the journal without resubmitting anything. If
+`batch wait` exits 2 with "already being driven by another process", the original is still
+running: watch it instead of retrying.
 
 Reading the result (stdout, also on exit 5/6):
 - `state`: `completed` | `pending` (resume with `next`) | `stopped` (`--fail-fast` hit a failure).
 - `succeeded`/`failed`/`pending`/`total`.
-- `ids`: the new or updated record id for each item, in input order (`null` = failed). Use them
-  for the next step instead of re-querying. Omitted for delete and runs over 500 records; for
-  those, add `--output results.jsonl` (one JSON line per record).
+- `ids`: the new or updated record id for each item, in input order. Use them for the next step
+  instead of re-querying. `null` = no id: failed, still pending, or never submitted (`stopped`).
+  Don't read `null` as failed: `failures[].index` lists the failures. Omitted for delete and runs
+  over 500 records; for those, add `--output results.jsonl` (one JSON line per record).
 - `failures[]`: `{index, ref, status, code, detail}`, where `index` is the item's position in your
   input. Fix those items, then re-run `batch` with only them. Don't resubmit the whole input:
   creates would be duplicated.
