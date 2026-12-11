@@ -277,17 +277,18 @@ async fn drive(
                 // NetSuite no longer knows the job (purged, or a bad id): retrying never helps,
                 // so fail the chunk's items rather than blocking the whole run forever.
                 Err(CliError::Api { status: 404, .. }) => {
+                    // Outcomes already collected by --detailed-progress are real; keep them.
                     let chunk = &mut journal.chunks[index];
-                    chunk.outcomes = vec![
+                    chunk.outcomes.resize(
+                        chunk.input.len(),
                         ItemOutcome::Failed {
                             status: 404,
                             code: Some("CLI_JOB_GONE".into()),
                             detail: format!(
                                 "job {job_id} no longer exists in NetSuite; outcome unknown, check the records"
                             ),
-                        };
-                        chunk.input.len()
-                    ];
+                        },
+                    );
                     chunk.state = ChunkState::Completed;
                 }
                 Err(error) => return Err(error),
@@ -447,7 +448,9 @@ async fn advance_chunk(
     let Some(job_id) = journal.chunks[index].job_id.clone() else {
         return Ok(());
     };
-    if journal.chunks[index].task_ids.is_empty() {
+    // A running job may not have created every task yet: list again until the list is complete.
+    let chunk = &journal.chunks[index];
+    if chunk.task_ids.len() != chunk.input.len() {
         journal.chunks[index].task_ids = list_task_ids(client, &job_id).await?;
     }
     loop {
@@ -471,7 +474,8 @@ async fn advance_chunk(
         for response in responses {
             let response = response?;
             // A later task may already be done in a parallel job; it is fetched again next time.
-            if is_not_finished(&response) {
+            // Anything that isn't clearly the record's final outcome is retried later too.
+            if !is_final_while_running(&response) {
                 reached_unfinished = true;
                 break;
             }
@@ -495,7 +499,8 @@ async fn collect_chunk(
     chunk: &mut Chunk,
     concurrency: usize,
 ) -> Result<(), CliError> {
-    if chunk.task_ids.is_empty() {
+    // A list saved while the job ran may be short; the finished job's list is authoritative.
+    if chunk.task_ids.len() != chunk.input.len() {
         chunk.task_ids = list_task_ids(client, job_id).await?;
     }
     // Outcomes already collected by --detailed-progress are kept; only the rest are fetched.
@@ -579,6 +584,24 @@ async fn get_task_result(
         .await
 }
 
+/// While a job runs, a task result is saved for good only if it is a 2xx or a 4xx carrying
+/// NetSuite's own error details for the record. A not-finished 404, a bare 404 from a gateway,
+/// a non-JSON body, or a 5xx/401/429 is not an outcome yet; the final collection settles it.
+fn is_final_while_running(response: &NsResponse) -> bool {
+    if response.is_success() {
+        return true;
+    }
+    let has_error_details = response.body.as_ref().is_some_and(|body| {
+        body["o:errorDetails"]
+            .as_array()
+            .is_some_and(|details| !details.is_empty())
+    });
+    (400..500).contains(&response.status)
+        && ![401, 429].contains(&response.status)
+        && has_error_details
+        && !is_not_finished(response)
+}
+
 /// A task that hasn't run yet: 404 with `OPERATION_NOT_FINISHED`, not a record outcome.
 fn is_not_finished(response: &NsResponse) -> bool {
     response.status == 404
@@ -639,6 +662,35 @@ mod tests {
         assert!(validate_record_type("customer/1").is_err());
         assert!(validate_record_type("customer?x=1").is_err());
         assert!(validate_record_type("").is_err());
+    }
+
+    #[test]
+    fn only_clear_record_outcomes_are_final_while_the_job_runs() {
+        let response = |status: u16, body: Option<Value>| NsResponse {
+            status,
+            body,
+            location: None,
+            text: None,
+        };
+        let details = |code: &str| Some(json!({"o:errorDetails": [{"o:errorCode": code}]}));
+        assert!(is_final_while_running(&response(204, None)));
+        assert!(is_final_while_running(&response(
+            400,
+            details("INVALID_VALUE")
+        )));
+        assert!(!is_final_while_running(&response(
+            404,
+            details("OPERATION_NOT_FINISHED")
+        )));
+        assert!(!is_final_while_running(&response(404, None)));
+        assert!(!is_final_while_running(&response(
+            500,
+            details("UNEXPECTED_ERROR")
+        )));
+        assert!(!is_final_while_running(&response(
+            429,
+            details("RATE_LIMIT")
+        )));
     }
 
     #[test]

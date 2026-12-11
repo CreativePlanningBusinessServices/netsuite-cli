@@ -160,7 +160,8 @@ fetches results while jobs run, using API concurrency during the run).
 
 Then run `netsuite-cli batch wait <runId> --timeout 90s`, with `--timeout` shorter than your
 tool-call limit (for example `90s` under a 2-minute Bash timeout). While the exit code is 6, run
-the summary's `next` command again. The jobs keep running in NetSuite between calls. If the
+the summary's `next` command again **with `--timeout 90s` added** (`next` has no timeout, so
+without it the call waits for the whole run). The jobs keep running in NetSuite between calls. If the
 process is killed, `batch wait` resumes from the journal without resubmitting anything.
 
 Reading the result (stdout, also on exit 5/6):
@@ -199,7 +200,7 @@ Behavior to keep in mind:
 | 3 | auth | M2M: credentials wrong/revoked/expired → rotate via `account cert generate` + `account cert upload` (over an auth-code login), then re-run `account add --flow m2m` with the new certificateId. Auth-code: refresh token expired → re-run `account add <alias> --flow auth-code ...`. `saved-search run`: message mentions "SOAP token" → run `account soap-auth <alias>` (interactive; needs the integration record's TBA consumer key/secret — see README "Saved searches (SOAP)") |
 | 4 | network | Retries with backoff (429/5xx) already happened — the failure is real. Exception: `saved-search run`'s SOAP client has no retry loop, so a transient network/5xx there is unretried — safe to retry the command yourself |
 | 5 | partial | `batch` finished but some records failed: stdout has the summary; fix the items in `failures[]` and re-run only those |
-| 6 | pending | `batch`/`job wait` hit `--timeout` (or `--no-wait`): run the summary's `next` command (`batch wait <runId> --timeout 90s`) until it isn't 6 |
+| 6 | pending | `batch`/`job wait` hit `--timeout` (or `--no-wait`): run the summary's `next` command with `--timeout 90s` added (`batch wait <runId> --timeout 90s`) until it isn't 6 |
 
 ## Gotchas
 
