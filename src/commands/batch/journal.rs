@@ -129,12 +129,22 @@ pub struct Chunk {
     pub state: ChunkState,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub job_id: Option<String>,
+    /// Outcomes in input order. Complete once the chunk is `Completed`; with
+    /// `--detailed-progress` a `Submitted` chunk holds the leading outcomes collected so far.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outcomes: Vec<ItemOutcome>,
+    /// The job's task ids in input order, kept once listed so detailed progress and the final
+    /// collection don't list them again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub task_ids: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent saved run settings"
+)]
 pub struct Journal {
     pub version: u32,
     pub run_id: String,
@@ -150,6 +160,9 @@ pub struct Journal {
     /// Set by `--fail-fast` once an item fails: no further chunks are submitted.
     #[serde(default)]
     pub halted: bool,
+    /// Collect each record's result as soon as its task finishes, instead of once per chunk.
+    #[serde(default)]
+    pub detailed_progress: bool,
     pub chunks: Vec<Chunk>,
 }
 
@@ -162,6 +175,7 @@ pub struct RunSpec {
     pub parallel: bool,
     pub fail_fast: bool,
     pub concurrency: usize,
+    pub detailed_progress: bool,
 }
 
 impl Journal {
@@ -188,6 +202,7 @@ impl Journal {
                     state: ChunkState::Pending,
                     job_id: None,
                     outcomes: vec![],
+                    task_ids: vec![],
                     input: chunk_input,
                 };
                 first += chunk.input.len();
@@ -207,6 +222,7 @@ impl Journal {
             concurrency: spec.concurrency,
             created_at: unix_now(),
             halted: false,
+            detailed_progress: spec.detailed_progress,
             chunks,
         }
     }
@@ -397,6 +413,7 @@ mod tests {
             parallel: false,
             fail_fast: false,
             concurrency: 2,
+            detailed_progress: false,
         }
     }
 

@@ -536,12 +536,20 @@ $ echo $?
   status file, so it uses none of NetSuite's concurrency. It's meant for a second terminal while
   an agent drives the run. Its stdout is human text, not JSON. When a human runs `batch` itself in
   a terminal, a one-line progress bar is shown on stderr instead.
+- **Detailed progress:** by default `batch` collects results once a whole chunk's job finishes,
+  so the bar counts chunks. `--detailed-progress` (on `batch create/update/upsert/delete`, or on
+  `batch wait` to switch an existing run over) collects each record's result as soon as its task
+  finishes, and the bar counts records. The per-record result requests are the same ones the
+  final collection would make (up to `--concurrency` at a time), just made while the job runs, plus
+  about one extra request per running job per poll.
 
 NetSuite behaviors the design depends on, verified live:
 - Job and task status say `succeeded` even when a record failed. Only each task's result shows
   the real outcome, which is why `batch` fetches one result per record.
 - A job keeps processing after a failed record. As a result, `--fail-fast` can only stop between
   chunks.
+- While a job runs, a task's result can be read as soon as that task finishes; an unfinished task
+  answers 404 `OPERATION_NOT_FINISHED`. Sequential tasks finish in input order.
 - Batches still fire per-record user event scripts.
 
 ### `job` — asynchronous requests (`Prefer: respond-async`)

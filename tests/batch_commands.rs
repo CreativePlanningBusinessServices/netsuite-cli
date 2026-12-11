@@ -27,6 +27,7 @@ fn spec(op: BatchOp, fail_fast: bool, concurrency: usize) -> RunSpec {
         parallel: false,
         fail_fast,
         concurrency,
+        detailed_progress: false,
     }
 }
 
@@ -336,6 +337,134 @@ async fn no_wait_leaves_the_run_pending_and_a_later_drive_resumes_it() {
     .await
     .unwrap();
     assert_eq!(summary["ids"], json!(["1", "2"]));
+}
+
+fn task_list(server: &MockServer, job_id: &str, task_ids: &[&str]) -> ResponseTemplate {
+    let items: Vec<Value> = task_ids
+        .iter()
+        .map(|task_id| {
+            json!({"links": [{"rel": "self", "href": format!(
+                "{}/services/rest/async/v1/job/{job_id}/task/{task_id}", server.uri()
+            )}]})
+        })
+        .collect();
+    ResponseTemplate::new(200).set_body_json(json!({"count": items.len(), "items": items}))
+}
+
+fn not_finished() -> ResponseTemplate {
+    ResponseTemplate::new(404).set_body_json(json!({
+        "title": "Not Found", "status": 404,
+        "o:errorDetails": [{"detail": "Unable to load task result.", "o:errorCode": "OPERATION_NOT_FINISHED"}]
+    }))
+}
+
+fn created_at(server: &MockServer, id: u32) -> ResponseTemplate {
+    ResponseTemplate::new(204).insert_header(
+        "Location",
+        format!("{}{RECORD_PATH}/{id}", server.uri()).as_str(),
+    )
+}
+
+#[tokio::test]
+async fn detailed_progress_collects_finished_records_while_the_job_runs() {
+    let server = MockServer::start().await;
+    let job = "/services/rest/async/v1/job/41";
+    Mock::given(method("POST"))
+        .and(path(RECORD_PATH))
+        .respond_with(accepted(&server, "41"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(job))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "completed": false, "id": "41", "progress": "processing"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{job}/task/")))
+        .respond_with(task_list(&server, "41", &["900", "901", "902"]))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{job}/task/900/result")))
+        .respond_with(created_at(&server, 1))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{job}/task/901/result")))
+        .respond_with(not_finished())
+        .mount(&server)
+        .await;
+
+    let (_dir, store) = store();
+    let mut run_spec = spec(BatchOp::Create, false, 2);
+    run_spec.detailed_progress = true;
+    let mut journal = Journal::new(run_spec, records(3));
+    let deadline = Instant::now() + Duration::from_millis(150);
+    let error = batch::drive_to_summary(
+        &client_for(&server),
+        &mut journal,
+        &store,
+        &options(2, Some(deadline)),
+        None,
+    )
+    .await
+    .unwrap_err();
+    let (kind, summary) = incomplete(error);
+    assert_eq!(kind, IncompleteKind::Pending);
+    assert_eq!(summary["succeeded"], 1);
+    assert_eq!(summary["pending"], 2);
+    assert_eq!(summary["ids"], json!(["1", null, null]));
+    let status = store.load_status(&journal.run_id).unwrap();
+    assert!(status.detailed);
+    assert_eq!(status.counts.succeeded, 1);
+    server.verify().await;
+
+    // The job finishes: resuming fetches only the results not collected yet.
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path(job))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "completed": true, "id": "41", "progress": "succeeded"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{job}/task/")))
+        .respond_with(task_list(&server, "41", &["900", "901", "902"]))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{job}/task/900/result")))
+        .respond_with(created_at(&server, 1))
+        .expect(0)
+        .mount(&server)
+        .await;
+    for (task_id, record_id) in [("901", 2), ("902", 3)] {
+        Mock::given(method("GET"))
+            .and(path(format!("{job}/task/{task_id}/result")))
+            .respond_with(created_at(&server, record_id))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let mut resumed = store.load(&journal.run_id).unwrap();
+    let summary = batch::drive_to_summary(
+        &client_for(&server),
+        &mut resumed,
+        &store,
+        &options(2, None),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(summary["ids"], json!(["1", "2", "3"]));
+    server.verify().await;
 }
 
 #[tokio::test]

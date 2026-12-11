@@ -15,20 +15,41 @@ const BAR_WIDTH: usize = 30;
 const STALE_AFTER_SECS: u64 = 60;
 const WATCH_INTERVAL: Duration = Duration::from_secs(1);
 
-fn processed(status: &RunStatus) -> usize {
-    status.counts.succeeded + status.counts.failed
+/// What the bar measures: records when their outcomes arrive one by one
+/// (`--detailed-progress`), otherwise chunks, since record counts then jump a chunk at a time.
+struct Progress {
+    done: usize,
+    total: usize,
+    unit: &'static str,
 }
 
-fn percent(status: &RunStatus) -> usize {
-    (processed(status) * 100)
-        .checked_div(status.counts.total)
+fn progress(status: &RunStatus) -> Progress {
+    if status.detailed {
+        Progress {
+            done: status.counts.succeeded + status.counts.failed,
+            total: status.counts.total,
+            unit: "records",
+        }
+    } else {
+        Progress {
+            done: status.chunks_done,
+            total: status.chunks_total,
+            unit: "chunks",
+        }
+    }
+}
+
+fn percent(progress: &Progress) -> usize {
+    (progress.done * 100)
+        .checked_div(progress.total)
         .unwrap_or(100)
 }
 
-fn bar(status: &RunStatus) -> String {
-    let filled = (processed(status) * BAR_WIDTH)
-        .checked_div(status.counts.total)
-        .unwrap_or(BAR_WIDTH);
+fn bar(progress: &Progress) -> String {
+    let filled = (progress.done * BAR_WIDTH)
+        .checked_div(progress.total)
+        .unwrap_or(BAR_WIDTH)
+        .min(BAR_WIDTH);
     format!("[{}{}]", "#".repeat(filled), "-".repeat(BAR_WIDTH - filled))
 }
 
@@ -43,9 +64,9 @@ pub fn format_duration(seconds: u64) -> String {
     }
 }
 
-fn eta(status: &RunStatus, now: u64) -> Option<String> {
-    let done = processed(status) as u64;
-    let remaining = status.counts.pending as u64;
+fn eta(status: &RunStatus, progress: &Progress, now: u64) -> Option<String> {
+    let done = progress.done as u64;
+    let remaining = progress.total.saturating_sub(progress.done) as u64;
     let elapsed = now.saturating_sub(status.started_at);
     if done == 0 || remaining == 0 || status.state != RunState::Running {
         return None;
@@ -57,19 +78,21 @@ fn eta(status: &RunStatus, now: u64) -> Option<String> {
 #[must_use]
 pub fn progress_line(status: &RunStatus) -> String {
     let now = unix_now();
+    let progress = progress(status);
     let mut line = format!(
-        "{} {} {:>3}%  {}/{}  ok {}  failed {}  jobs {}  {}",
+        "{} {} {:>3}%  {}/{} {}  ok {}  failed {}  jobs {}  {}",
         status.run_id,
-        bar(status),
-        percent(status),
-        processed(status),
-        status.counts.total,
+        bar(&progress),
+        percent(&progress),
+        progress.done,
+        progress.total,
+        progress.unit,
         status.counts.succeeded,
         status.counts.failed,
         status.running_jobs.len(),
         format_duration(now.saturating_sub(status.started_at)),
     );
-    if let Some(eta) = eta(status, now) {
+    if let Some(eta) = eta(status, &progress, now) {
         let _ = write!(line, "  eta ~{eta}");
     }
     line
@@ -87,13 +110,15 @@ pub fn dashboard(status: &RunStatus, now: u64) -> String {
         status.record_type,
         status.alias
     );
+    let progress = progress(status);
     let _ = writeln!(
         out,
-        "{} {:>3}%  {}/{} processed",
-        bar(status),
-        percent(status),
-        processed(status),
-        status.counts.total
+        "{} {:>3}%  {}/{} {} processed",
+        bar(&progress),
+        percent(&progress),
+        progress.done,
+        progress.total,
+        progress.unit
     );
     let _ = write!(
         out,
@@ -103,7 +128,7 @@ pub fn dashboard(status: &RunStatus, now: u64) -> String {
         status.counts.pending,
         format_duration(now.saturating_sub(status.started_at))
     );
-    if let Some(eta) = eta(status, now) {
+    if let Some(eta) = eta(status, &progress, now) {
         let _ = write!(out, "   eta ~{eta}");
     }
     out.push('\n');
@@ -233,6 +258,13 @@ mod tests {
 
     fn status(state: RunState, succeeded: usize, failed: usize, total: usize) -> RunStatus {
         RunStatus {
+            detailed: true,
+            ..chunked(state, succeeded, failed, total)
+        }
+    }
+
+    fn chunked(state: RunState, succeeded: usize, failed: usize, total: usize) -> RunStatus {
+        RunStatus {
             run_id: "b1234abcd".into(),
             op: BatchOp::Create,
             record_type: "customer".into(),
@@ -257,13 +289,14 @@ mod tests {
                 code: Some("INVALID_VALUE".into()),
                 detail: "Unable to parse value".into(),
             }],
+            detailed: false,
         }
     }
 
     #[test]
     fn dashboard_shows_counts_jobs_failures_and_eta() {
         let view = dashboard(&status(RunState::Running, 90, 10, 250), 1_100);
-        assert!(view.contains(" 40%  100/250 processed"), "{view}");
+        assert!(view.contains(" 40%  100/250 records processed"), "{view}");
         assert!(
             view.contains("ok 90   failed 10   pending 150   elapsed 1m40s   eta ~2m30s"),
             "{view}"
@@ -277,6 +310,18 @@ mod tests {
             "{view}"
         );
         assert!(view.contains("running (updated 0s ago)"), "{view}");
+    }
+
+    #[test]
+    fn without_detailed_progress_the_bar_counts_chunks() {
+        let view = dashboard(&chunked(RunState::Running, 90, 10, 250), 1_100);
+        assert!(view.contains(" 33%  1/3 chunks processed"), "{view}");
+        assert!(view.contains("elapsed 1m40s   eta ~3m20s"), "{view}");
+        let line = progress_line(&chunked(RunState::Running, 90, 10, 250));
+        assert!(
+            line.contains(" 33%  1/3 chunks  ok 90  failed 10  jobs 1"),
+            "{line}"
+        );
     }
 
     #[test]

@@ -338,6 +338,9 @@ pub enum BatchAction {
         /// Write every record's outcome as JSON Lines to this file
         #[arg(long)]
         output: Option<PathBuf>,
+        /// Turn on per-record progress for this run from now on (see `batch create --help`)
+        #[arg(long)]
+        detailed_progress: bool,
     },
     /// Live human-readable progress of a batch run (reads local state only; no API calls)
     #[command(
@@ -371,6 +374,10 @@ pub struct BatchRunArgs {
     /// Write every record's outcome as JSON Lines to this file
     #[arg(long)]
     pub output: Option<PathBuf>,
+    /// Track progress per record instead of per 100-record chunk, collecting each result as its
+    /// task finishes (up to --concurrency requests at a time while jobs run)
+    #[arg(long)]
+    pub detailed_progress: bool,
 }
 
 #[derive(Subcommand)]
@@ -1188,6 +1195,7 @@ async fn dispatch_batch(cli: &Cli, action: &BatchAction) -> Result<serde_json::V
             timeout,
             concurrency,
             output,
+            detailed_progress,
         } => {
             wait_batch(
                 cli,
@@ -1195,6 +1203,7 @@ async fn dispatch_batch(cli: &Cli, action: &BatchAction) -> Result<serde_json::V
                 timeout.as_deref(),
                 *concurrency,
                 output.as_deref(),
+                *detailed_progress,
             )
             .await
         }
@@ -1245,6 +1254,7 @@ async fn start_batch(
             parallel: run.parallel,
             fail_fast: run.fail_fast,
             concurrency,
+            detailed_progress: run.detailed_progress,
         },
         input,
     );
@@ -1278,10 +1288,12 @@ async fn wait_batch(
     timeout: Option<&str>,
     concurrency: Option<u64>,
     output_file: Option<&Path>,
+    detailed_progress: bool,
 ) -> Result<serde_json::Value, CliError> {
     let deadline = batch_deadline(timeout)?;
     let store = JournalStore::default_store()?;
     let mut journal = store.load(run_id)?;
+    journal.detailed_progress |= detailed_progress;
     let finished = journal.in_flight() == 0 && (journal.halted || !journal.has_unsubmitted());
     if finished {
         return batch::finish(&journal, output_file);

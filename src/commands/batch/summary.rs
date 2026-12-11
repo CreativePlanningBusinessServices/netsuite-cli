@@ -63,6 +63,10 @@ pub struct RunStatus {
     pub updated_at: u64,
     pub driver_active: bool,
     pub recent_failures: Vec<Failure>,
+    /// Record counts are live (`--detailed-progress`); otherwise they move a chunk at a time,
+    /// so progress is shown in chunks.
+    #[serde(default)]
+    pub detailed: bool,
 }
 
 /// The command's stdout result.
@@ -121,11 +125,11 @@ pub fn item_lines(journal: &Journal) -> Vec<ItemLine> {
     let mut lines = Vec::with_capacity(journal.total());
     for chunk in &journal.chunks {
         for offset in 0..chunk.input.len() {
+            // Outcomes exist only for a completed chunk or, with --detailed-progress, the
+            // leading records of a running one.
             let outcome = match chunk.outcomes.get(offset) {
-                Some(outcome) if chunk.state == ChunkState::Completed => {
-                    LineOutcome::Done(outcome.clone())
-                }
-                _ => LineOutcome::Pending { result: "pending" },
+                Some(outcome) => LineOutcome::Done(outcome.clone()),
+                None => LineOutcome::Pending { result: "pending" },
             };
             lines.push(ItemLine {
                 index: chunk.first + offset,
@@ -177,10 +181,7 @@ fn tally(journal: &Journal) -> Tally {
             ChunkState::Pending => {}
         }
         for offset in 0..chunk.input.len() {
-            let outcome = (chunk.state == ChunkState::Completed)
-                .then(|| chunk.outcomes.get(offset))
-                .flatten();
-            match outcome {
+            match chunk.outcomes.get(offset) {
                 Some(ItemOutcome::Ok { id }) => {
                     counts.succeeded += 1;
                     ids.push(id.clone());
@@ -234,6 +235,7 @@ pub fn status(journal: &Journal, driving: bool) -> RunStatus {
         updated_at: unix_now(),
         driver_active: driving,
         recent_failures: tally.failures[recent_start..].to_vec(),
+        detailed: journal.detailed_progress,
     }
 }
 

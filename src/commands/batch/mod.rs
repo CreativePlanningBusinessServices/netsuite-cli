@@ -10,6 +10,8 @@
 //! - `X-NetSuite-Idempotency-Key` must be a UUID; a reused key answers 409 `IDEMPOTENCY_ERROR`
 //!   with `Location` pointing at the original job.
 //! - Batch DELETE is async-only (400 without `Prefer: respond-async`).
+//! - While a job runs, each task's `/result` is readable as soon as that task finishes; an
+//!   unfinished one answers 404 `OPERATION_NOT_FINISHED`. Sequential tasks finish in input order.
 //! - PUT rejects the whole batch synchronously if any item lacks `externalId`.
 
 pub mod input;
@@ -259,7 +261,13 @@ async fn drive(
                 continue;
             };
             match job::status(client, &job_id).await {
-                Ok(job_status) if job_status["completed"] != Value::Bool(true) => continue,
+                Ok(job_status) if job_status["completed"] != Value::Bool(true) => {
+                    if journal.detailed_progress {
+                        advance_chunk(client, journal, index, store, options, &deadline_passed)
+                            .await?;
+                    }
+                    continue;
+                }
                 Ok(_) => {
                     collect_chunk(client, &job_id, &mut journal.chunks[index], concurrency).await?;
                 }
@@ -303,12 +311,11 @@ fn report(
 }
 
 fn halt_on_failure(journal: &mut Journal, index: usize) {
-    let chunk = &journal.chunks[index];
-    let failed = chunk.state == ChunkState::Completed
-        && chunk
-            .outcomes
-            .iter()
-            .any(|outcome| matches!(outcome, ItemOutcome::Failed { .. }));
+    // Outcomes exist only for a completed chunk or, with --detailed-progress, a running one.
+    let failed = journal.chunks[index]
+        .outcomes
+        .iter()
+        .any(|outcome| matches!(outcome, ItemOutcome::Failed { .. }));
     if journal.fail_fast && failed {
         journal.halted = true;
     }
@@ -419,19 +426,87 @@ fn last_path_segment(url: &str) -> String {
         .to_string()
 }
 
+/// Collects the results of a running job's tasks that have finished since the last poll, in
+/// input order, a window of `--concurrency` requests at a time (the same cap as the final
+/// collection), saving and reporting after each window. Tasks finish about as fast as their
+/// results can be fetched, so it stops at the first unfinished task, once the deadline passes,
+/// or after one `poll_max`, so other running jobs still get polled.
+async fn advance_chunk(
+    client: &NsClient,
+    journal: &mut Journal,
+    index: usize,
+    store: &JournalStore,
+    options: &DriveOptions<'_>,
+    deadline_passed: &impl Fn() -> bool,
+) -> Result<(), CliError> {
+    let started = Instant::now();
+    let concurrency = options.concurrency.max(1);
+    let Some(job_id) = journal.chunks[index].job_id.clone() else {
+        return Ok(());
+    };
+    if journal.chunks[index].task_ids.is_empty() {
+        journal.chunks[index].task_ids = list_task_ids(client, &job_id).await?;
+    }
+    loop {
+        let chunk = &journal.chunks[index];
+        let window: Vec<&String> = chunk
+            .task_ids
+            .iter()
+            .skip(chunk.outcomes.len())
+            .take(concurrency)
+            .collect();
+        if window.is_empty() {
+            return Ok(());
+        }
+        let responses: Vec<Result<NsResponse, CliError>> = futures_util::stream::iter(window)
+            .map(|task_id| get_task_result(client, &job_id, task_id))
+            .buffered(concurrency)
+            .collect()
+            .await;
+        let mut outcomes = vec![];
+        let mut reached_unfinished = false;
+        for response in responses {
+            let response = response?;
+            // A later task may already be done in a parallel job; it is fetched again next time.
+            if is_not_finished(&response) {
+                reached_unfinished = true;
+                break;
+            }
+            outcomes.push(outcome_from(response)?);
+        }
+        if !outcomes.is_empty() {
+            journal.chunks[index].outcomes.extend(outcomes);
+            halt_on_failure(journal, index);
+            store.save(journal)?;
+            report(journal, store, options)?;
+        }
+        if reached_unfinished || deadline_passed() || started.elapsed() >= options.poll_max {
+            return Ok(());
+        }
+    }
+}
+
 async fn collect_chunk(
     client: &NsClient,
     job_id: &str,
     chunk: &mut Chunk,
     concurrency: usize,
 ) -> Result<(), CliError> {
-    let task_ids = list_task_ids(client, job_id).await?;
-    let fetched: Vec<Result<ItemOutcome, CliError>> = futures_util::stream::iter(&task_ids)
+    if chunk.task_ids.is_empty() {
+        chunk.task_ids = list_task_ids(client, job_id).await?;
+    }
+    // Outcomes already collected by --detailed-progress are kept; only the rest are fetched.
+    let remaining = chunk
+        .task_ids
+        .get(chunk.outcomes.len()..)
+        .unwrap_or_default();
+    let fetched: Vec<Result<ItemOutcome, CliError>> = futures_util::stream::iter(remaining)
         .map(|task_id| fetch_outcome(client, job_id, task_id))
         .buffered(concurrency)
         .collect()
         .await;
-    let mut outcomes = fetched.into_iter().collect::<Result<Vec<_>, _>>()?;
+    let mut outcomes = std::mem::take(&mut chunk.outcomes);
+    outcomes.extend(fetched.into_iter().collect::<Result<Vec<_>, _>>()?);
     let expected = chunk.input.len();
     if outcomes.len() != expected {
         let detail = format!(
@@ -482,7 +557,15 @@ async fn fetch_outcome(
     job_id: &str,
     task_id: &str,
 ) -> Result<ItemOutcome, CliError> {
-    let response = client
+    outcome_from(get_task_result(client, job_id, task_id).await?)
+}
+
+async fn get_task_result(
+    client: &NsClient,
+    job_id: &str,
+    task_id: &str,
+) -> Result<NsResponse, CliError> {
+    client
         .send(
             reqwest::Method::GET,
             &format!("/services/rest/async/v1/job/{job_id}/task/{task_id}/result"),
@@ -490,7 +573,22 @@ async fn fetch_outcome(
             &[],
             None,
         )
-        .await?;
+        .await
+}
+
+/// A task that hasn't run yet: 404 with `OPERATION_NOT_FINISHED`, not a record outcome.
+fn is_not_finished(response: &NsResponse) -> bool {
+    response.status == 404
+        && response.body.as_ref().is_some_and(|body| {
+            body["o:errorDetails"].as_array().is_some_and(|details| {
+                details
+                    .iter()
+                    .any(|detail| detail["o:errorCode"] == "OPERATION_NOT_FINISHED")
+            })
+        })
+}
+
+fn outcome_from(response: NsResponse) -> Result<ItemOutcome, CliError> {
     if response.is_success() {
         return Ok(ItemOutcome::Ok {
             id: response.location.as_deref().map(last_path_segment),

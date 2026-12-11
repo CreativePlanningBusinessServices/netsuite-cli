@@ -154,7 +154,9 @@ chunks and returns at once (exit **6**, `"state":"pending"`). Never send stderr 
 don't read. The first stderr line is the started event, and its `watch` field is the command
 (`netsuite-cli batch watch <runId>`). Give it to the user, ready to paste into another terminal,
 before you wait on the run. It shows a live progress bar, counts, ETA and recent failures, and it
-reads only local state, so it costs no API concurrency.
+reads only local state, so it costs no API concurrency. By default the bar moves one 100-record
+chunk at a time; add `--detailed-progress` only if the user asks for per-record progress (it
+fetches results while jobs run, using API concurrency during the run).
 
 Then run `netsuite-cli batch wait <runId> --timeout 90s`, with `--timeout` shorter than your
 tool-call limit (for example `90s` under a 2-minute Bash timeout). While the exit code is 6, run
