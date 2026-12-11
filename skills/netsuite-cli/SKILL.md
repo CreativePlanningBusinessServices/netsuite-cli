@@ -141,24 +141,25 @@ parallel fan-out uses them all up. Then the user's integrations, scripts and col
 
 ```bash
 # Input: JSON array, {"items":[...]}, or JSON Lines; inline, @file, or - (stdin)
-netsuite-cli batch create <type> --data @records.jsonl --timeout 90s
-netsuite-cli batch update <type> --data '[{"id":42,"email":"a@b.co"},{"externalId":"X-1","phone":"555"}]' --timeout 90s
-netsuite-cli batch upsert <type> --data @rows.json --timeout 90s        # every item needs externalId
-netsuite-cli batch delete <type> --ids 101,102,eid:X-7 --timeout 90s    # or --ids @ids.txt / --ids -
-netsuite-cli batch create <type> --data @records.jsonl --dry-run        # validate + plan, sends nothing
+netsuite-cli batch create <type> --data @records.jsonl --no-wait
+netsuite-cli batch update <type> --data '[{"id":42,"email":"a@b.co"},{"externalId":"X-1","phone":"555"}]' --no-wait
+netsuite-cli batch upsert <type> --data @rows.json --no-wait        # every item needs externalId
+netsuite-cli batch delete <type> --ids 101,102,eid:X-7 --no-wait    # or --ids @ids.txt / --ids -
+netsuite-cli batch create <type> --data @records.jsonl --dry-run    # validate + plan, sends nothing
+netsuite-cli batch wait <runId> --timeout 90s                       # drive the run to completion
 ```
 
-**Always pass `--timeout` shorter than your tool-call limit** (for example `90s` under a 2-minute
-Bash timeout). If the run isn't finished by then, the CLI exits **6** with
-`"state":"pending"` and `"next":"netsuite-cli batch wait <runId>"`. Run that `next` command again
-(with `--timeout`) until the exit code isn't 6. The jobs keep running in NetSuite between calls.
-If the process is killed, the `{"event":"started","runId":…}` line on stderr still has the run id,
-and `batch wait` resumes from the journal without resubmitting anything.
+**Start with `--no-wait`, show the watch command, then wait.** `--no-wait` submits the first
+chunks and returns at once (exit **6**, `"state":"pending"`). Never send stderr to a file you
+don't read. The first stderr line is the started event, and its `watch` field is the command
+(`netsuite-cli batch watch <runId>`). Give it to the user, ready to paste into another terminal,
+before you wait on the run. It shows a live progress bar, counts, ETA and recent failures, and it
+reads only local state, so it costs no API concurrency.
 
-**Tell the user how to watch:** right after starting a batch, give the user the `watch` command
-from the started event or the summary, ready to paste into another terminal:
-`netsuite-cli batch watch <runId>`. It shows a live progress bar, counts, ETA and recent
-failures, and it reads only local state, so it costs no API concurrency.
+Then run `netsuite-cli batch wait <runId> --timeout 90s`, with `--timeout` shorter than your
+tool-call limit (for example `90s` under a 2-minute Bash timeout). While the exit code is 6, run
+the summary's `next` command again. The jobs keep running in NetSuite between calls. If the
+process is killed, `batch wait` resumes from the journal without resubmitting anything.
 
 Reading the result (stdout, also on exit 5/6):
 - `state`: `completed` | `pending` (resume with `next`) | `stopped` (`--fail-fast` hit a failure).
@@ -196,7 +197,7 @@ Behavior to keep in mind:
 | 3 | auth | M2M: credentials wrong/revoked/expired → rotate via `account cert generate` + `account cert upload` (over an auth-code login), then re-run `account add --flow m2m` with the new certificateId. Auth-code: refresh token expired → re-run `account add <alias> --flow auth-code ...`. `saved-search run`: message mentions "SOAP token" → run `account soap-auth <alias>` (interactive; needs the integration record's TBA consumer key/secret — see README "Saved searches (SOAP)") |
 | 4 | network | Retries with backoff (429/5xx) already happened — the failure is real. Exception: `saved-search run`'s SOAP client has no retry loop, so a transient network/5xx there is unretried — safe to retry the command yourself |
 | 5 | partial | `batch` finished but some records failed: stdout has the summary; fix the items in `failures[]` and re-run only those |
-| 6 | pending | `batch`/`job wait` hit `--timeout`: run the summary's `next` command (`batch wait <runId> --timeout 90s`) until it isn't 6 |
+| 6 | pending | `batch`/`job wait` hit `--timeout` (or `--no-wait`): run the summary's `next` command (`batch wait <runId> --timeout 90s`) until it isn't 6 |
 
 ## Gotchas
 
