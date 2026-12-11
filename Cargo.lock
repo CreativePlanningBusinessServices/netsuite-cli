@@ -1174,6 +1174,7 @@ dependencies = [
  "base64",
  "clap",
  "directories",
+ "futures-util",
  "hmac",
  "jsonwebtoken",
  "keyring",

@@ -113,6 +113,16 @@ pub fn default_config_path() -> Result<PathBuf, CliError> {
     Ok(project_dirs()?.config_dir().join("config.toml"))
 }
 
+/// Directory for batch-run journals and status files, in the platform's per-user local data
+/// location.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if the user's home directory cannot be determined.
+pub fn default_batch_dir() -> Result<PathBuf, CliError> {
+    Ok(project_dirs()?.data_local_dir().join("batch"))
+}
+
 /// Path of the cache directory in the platform's per-user cache location.
 ///
 /// # Errors

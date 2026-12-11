@@ -80,6 +80,39 @@ pub async fn status(client: &NsClient, job_id: &str) -> Result<Value, CliError> 
     Ok(response.body.unwrap_or(Value::Null))
 }
 
+/// Polls job `job_id` until it completes (1s, backing off to 10s) and returns its final status.
+///
+/// # Errors
+///
+/// Returns any error from the status request, and [`CliError::Incomplete`] (pending, carrying the
+/// last status) if `deadline` passes first.
+pub async fn wait(
+    client: &NsClient,
+    job_id: &str,
+    deadline: Option<std::time::Instant>,
+) -> Result<Value, CliError> {
+    let mut interval = std::time::Duration::from_secs(1);
+    loop {
+        let job_status = status(client, job_id).await?;
+        if job_status["completed"] == Value::Bool(true) {
+            return Ok(job_status);
+        }
+        let remaining =
+            deadline.map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()));
+        if remaining.is_some_and(|remaining| remaining.is_zero()) {
+            return Err(CliError::Incomplete {
+                kind: crate::error::IncompleteKind::Pending,
+                message: format!(
+                    "job {job_id} is still running; rerun `netsuite-cli job wait {job_id}`"
+                ),
+                summary: job_status,
+            });
+        }
+        tokio::time::sleep(remaining.map_or(interval, |remaining| interval.min(remaining))).await;
+        interval = (interval * 3 / 2).min(std::time::Duration::from_secs(10));
+    }
+}
+
 /// Lists the tasks of job `job_id`.
 ///
 /// # Errors
@@ -144,7 +177,7 @@ async fn resolve_single_task_id(client: &NsClient, job_id: &str) -> Result<Strin
 /// The task-list schema only guarantees `links` with a self href ending in
 /// `.../task/{taskId}`; `id` is a speculative convenience field some responses
 /// omit, so it falls back to deriving the id from the self link's href.
-fn extract_task_ids(task_list: &Value) -> Vec<String> {
+pub(crate) fn extract_task_ids(task_list: &Value) -> Vec<String> {
     task_list["items"]
         .as_array()
         .cloned()

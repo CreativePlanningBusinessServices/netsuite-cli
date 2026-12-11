@@ -14,6 +14,33 @@ pub enum CliError {
     Auth(String),
     #[error("{0}")]
     Network(String),
+    /// A long-running command (a batch run, `job wait`) stopped before everything succeeded.
+    /// Unlike the other kinds, `summary` is the command's normal result and goes to stdout; the
+    /// stderr envelope only names the kind.
+    #[error("{message}")]
+    Incomplete {
+        kind: IncompleteKind,
+        message: String,
+        summary: Value,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IncompleteKind {
+    /// Every item was processed (or the run was stopped by `--fail-fast`) and some failed.
+    Partial,
+    /// Work is still queued or running server-side; resume with `batch wait` / `job wait`.
+    Pending,
+}
+
+impl IncompleteKind {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            IncompleteKind::Partial => "partial",
+            IncompleteKind::Pending => "pending",
+        }
+    }
 }
 
 impl CliError {
@@ -24,6 +51,14 @@ impl CliError {
             CliError::Usage(_) => 2,
             CliError::Auth(_) => 3,
             CliError::Network(_) => 4,
+            CliError::Incomplete {
+                kind: IncompleteKind::Partial,
+                ..
+            } => 5,
+            CliError::Incomplete {
+                kind: IncompleteKind::Pending,
+                ..
+            } => 6,
         }
     }
 
@@ -38,6 +73,9 @@ impl CliError {
             CliError::Usage(message) => json!({"kind": "usage", "message": message}),
             CliError::Auth(message) => json!({"kind": "auth", "message": message}),
             CliError::Network(message) => json!({"kind": "network", "message": message}),
+            CliError::Incomplete { kind, message, .. } => {
+                json!({"kind": kind.as_str(), "message": message})
+            }
         }
     }
 }
@@ -60,6 +98,22 @@ mod tests {
         assert_eq!(CliError::Usage("no account".into()).exit_code(), 2);
         assert_eq!(CliError::Auth("expired".into()).exit_code(), 3);
         assert_eq!(CliError::Network("timeout".into()).exit_code(), 4);
+        let partial = CliError::Incomplete {
+            kind: IncompleteKind::Partial,
+            message: "3 failed".into(),
+            summary: json!({}),
+        };
+        assert_eq!(partial.exit_code(), 5);
+        assert_eq!(
+            partial.to_json(),
+            json!({"kind": "partial", "message": "3 failed"})
+        );
+        let pending = CliError::Incomplete {
+            kind: IncompleteKind::Pending,
+            message: "still running".into(),
+            summary: json!({}),
+        };
+        assert_eq!(pending.exit_code(), 6);
     }
 
     #[test]
