@@ -6,7 +6,7 @@ use std::io::Write as _;
 use std::time::Duration;
 
 use super::journal::{JournalStore, unix_now};
-use super::summary::{RunState, RunStatus};
+use super::summary::{self, RunState, RunStatus};
 use crate::error::CliError;
 
 const BAR_WIDTH: usize = 30;
@@ -218,7 +218,7 @@ fn truncate(text: &str, max_chars: usize) -> String {
 pub async fn watch(store: &JournalStore, run_id: &str, interactive: bool) -> Result<(), CliError> {
     let mut last_view = String::new();
     loop {
-        let status = store.load_status(run_id)?;
+        let status = load_status_or_journal(store, run_id)?;
         let now = unix_now();
         let view = dashboard(&status, now);
         // Compare without the clock-driven parts so a piped watch prints only real changes.
@@ -237,6 +237,18 @@ pub async fn watch(store: &JournalStore, run_id: &str, interactive: bool) -> Res
         }
         tokio::time::sleep(WATCH_INTERVAL).await;
     }
+}
+
+/// The status file, or, if it isn't there yet (a run written by an older version, or one whose
+/// driver died before its first status write), a status derived from the journal. Its
+/// `updated_at` is the run's start, so a run nobody is driving shows as stale.
+fn load_status_or_journal(store: &JournalStore, run_id: &str) -> Result<RunStatus, CliError> {
+    store.load_status(run_id).or_else(|status_error| {
+        let journal = store.load(run_id).map_err(|_| status_error)?;
+        let mut status = summary::status(&journal, true);
+        status.updated_at = journal.created_at;
+        Ok(status)
+    })
 }
 
 fn strip_clock(view: &str) -> String {
@@ -333,6 +345,38 @@ mod tests {
         );
         let paused = dashboard(&status(RunState::Pending, 0, 0, 10), 1_100);
         assert!(paused.contains("paused"), "{paused}");
+    }
+
+    #[test]
+    fn watch_falls_back_to_the_journal_until_the_status_file_exists() {
+        use super::super::journal::{ChunkInput, Journal, RunSpec};
+        let dir = tempfile::tempdir().unwrap();
+        let store = JournalStore::new(dir.path().to_path_buf());
+        let journal = Journal::new(
+            RunSpec {
+                alias: "dev".into(),
+                account_id: "TSTDRV1".into(),
+                op: BatchOp::Delete,
+                record_type: "customer".into(),
+                parallel: false,
+                fail_fast: false,
+                concurrency: 2,
+                detailed_progress: false,
+            },
+            ChunkInput::Ids((0..150).map(|id| id.to_string()).collect()),
+        );
+        store.save(&journal).unwrap();
+        let status = load_status_or_journal(&store, &journal.run_id).unwrap();
+        assert_eq!(status.state, RunState::Running);
+        assert_eq!(status.counts.pending, 150);
+        assert_eq!(status.chunks_total, 2);
+        assert_eq!(status.updated_at, journal.created_at);
+
+        let missing = load_status_or_journal(&store, "b00000000").unwrap_err();
+        assert!(
+            missing.to_string().contains("no batch run 'b00000000'"),
+            "{missing}"
+        );
     }
 
     #[test]

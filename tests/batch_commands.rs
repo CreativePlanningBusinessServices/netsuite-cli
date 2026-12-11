@@ -468,6 +468,31 @@ async fn detailed_progress_collects_finished_records_while_the_job_runs() {
 }
 
 #[tokio::test]
+async fn the_status_file_exists_while_the_first_submit_is_in_flight() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(RECORD_PATH))
+        .respond_with(accepted(&server, "51").set_delay(Duration::from_millis(400)))
+        .mount(&server)
+        .await;
+
+    let (_dir, store) = store();
+    let mut journal = Journal::new(spec(BatchOp::Create, false, 2), records(2));
+    let run_id = journal.run_id.clone();
+    let client = client_for(&server);
+    let drive_options = options(2, Some(Instant::now()));
+    let drive = batch::drive_to_summary(&client, &mut journal, &store, &drive_options, None);
+    let check = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        store
+            .load_status(&run_id)
+            .map(|status| status.counts.pending)
+    };
+    let (_, early) = tokio::join!(drive, check);
+    assert_eq!(early.unwrap(), 2);
+}
+
+#[tokio::test]
 async fn a_synchronously_rejected_chunk_fails_all_its_records_without_polling() {
     let server = MockServer::start().await;
     Mock::given(method("PUT"))

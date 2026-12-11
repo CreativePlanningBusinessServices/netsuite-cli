@@ -1259,6 +1259,8 @@ async fn start_batch(
         input,
     );
     store.save(&journal)?;
+    // The status file exists before the watch command is printed, so watching never races it.
+    store.save_status(&batch::summary::status(&journal, true))?;
     // One stderr line before any waiting, so a caller killed mid-run still has the run id.
     eprintln!(
         "{}",

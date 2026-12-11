@@ -209,6 +209,8 @@ async fn drive(
             .deadline
             .is_some_and(|deadline| Instant::now() >= deadline)
     };
+    // A status file before the first (possibly slow) submit, so `batch watch` has something to read.
+    report(journal, store, options)?;
     loop {
         let past_deadline = deadline_passed();
         if first_wave || !past_deadline {
@@ -227,6 +229,7 @@ async fn drive(
                 submit_chunk(client, journal, index).await?;
                 halt_on_failure(journal, index);
                 store.save(journal)?;
+                report(journal, store, options)?;
             }
         }
         first_wave = false;
