@@ -80,8 +80,10 @@ pub fn parse_duration(text: &str) -> Result<Duration, CliError> {
     };
     number
         .parse::<u64>()
-        .map(|count| Duration::from_secs(count * multiplier))
-        .map_err(|_| {
+        .ok()
+        .and_then(|count| count.checked_mul(multiplier))
+        .map(Duration::from_secs)
+        .ok_or_else(|| {
             CliError::Usage(format!(
                 "--timeout must be seconds or a number with s/m/h (e.g. 90s, 5m), got '{text}'"
             ))
@@ -200,12 +202,19 @@ async fn drive(
     let concurrency = options.concurrency.max(1);
     let mut interval = options.poll_initial;
     let mut first_wave = true;
-    loop {
-        let past_deadline = options
+    let deadline_passed = || {
+        options
             .deadline
-            .is_some_and(|deadline| Instant::now() >= deadline);
+            .is_some_and(|deadline| Instant::now() >= deadline)
+    };
+    loop {
+        let past_deadline = deadline_passed();
         if first_wave || !past_deadline {
             while journal.in_flight() < concurrency && !journal.halted {
+                // Submits and collects take time too; re-check so --timeout bounds the run.
+                if !first_wave && deadline_passed() {
+                    break;
+                }
                 let Some(index) = journal
                     .chunks
                     .iter()
@@ -240,15 +249,38 @@ async fn drive(
             .filter(|(_, chunk)| chunk.state == ChunkState::Submitted)
             .map(|(index, _)| index)
             .collect();
-        for index in submitted {
+        // Always poll at least one job (the nap may end exactly at the deadline), then stop
+        // between chunks once the deadline passes; the next loop pass returns pending.
+        for (polled, index) in submitted.into_iter().enumerate() {
+            if polled > 0 && deadline_passed() {
+                break;
+            }
             let Some(job_id) = journal.chunks[index].job_id.clone() else {
                 continue;
             };
-            let job_status = job::status(client, &job_id).await?;
-            if job_status["completed"] != Value::Bool(true) {
-                continue;
+            match job::status(client, &job_id).await {
+                Ok(job_status) if job_status["completed"] != Value::Bool(true) => continue,
+                Ok(_) => {
+                    collect_chunk(client, &job_id, &mut journal.chunks[index], concurrency).await?;
+                }
+                // NetSuite no longer knows the job (purged, or a bad id): retrying never helps,
+                // so fail the chunk's items rather than blocking the whole run forever.
+                Err(CliError::Api { status: 404, .. }) => {
+                    let chunk = &mut journal.chunks[index];
+                    chunk.outcomes = vec![
+                        ItemOutcome::Failed {
+                            status: 404,
+                            code: Some("CLI_JOB_GONE".into()),
+                            detail: format!(
+                                "job {job_id} no longer exists in NetSuite; outcome unknown, check the records"
+                            ),
+                        };
+                        chunk.input.len()
+                    ];
+                    chunk.state = ChunkState::Completed;
+                }
+                Err(error) => return Err(error),
             }
-            collect_chunk(client, &job_id, &mut journal.chunks[index], concurrency).await?;
             halt_on_failure(journal, index);
             store.save(journal)?;
             report(journal, store, options)?;
@@ -283,9 +315,10 @@ fn halt_on_failure(journal: &mut Journal, index: usize) {
 }
 
 /// A status that says the request never got a real answer, as opposed to NetSuite judging the
-/// request itself: these abort the run (resumable) instead of failing the chunk's items.
+/// request itself: these abort the run (resumable) instead of failing the chunk's items. A 403
+/// is a permission rejection, which resubmitting never fixes, so it fails the items instead.
 fn is_transport_failure(status: u16) -> bool {
-    status == 401 || status == 403 || status == 429 || status >= 500
+    status == 401 || status == 429 || status >= 500
 }
 
 async fn submit_chunk(
@@ -463,7 +496,13 @@ async fn fetch_outcome(
             id: response.location.as_deref().map(last_path_segment),
         });
     }
-    if is_transport_failure(response.status) {
+    // A task result's status is the record's own stored outcome: re-fetching returns the same
+    // 500 or 403 forever, so those fail the item. Only auth, throttling, and a 5xx without a
+    // NetSuite error body (a gateway, not the record) mean the fetch itself never got an answer.
+    let fetch_failed = response.status == 401
+        || response.status == 429
+        || (response.status >= 500 && response.body.is_none());
+    if fetch_failed {
         return Err(response.into_api_error());
     }
     Ok(failed_outcome(response))
@@ -481,6 +520,7 @@ mod tests {
         assert_eq!(parse_duration("1h").unwrap(), Duration::from_secs(3600));
         assert!(parse_duration("soon").is_err());
         assert!(parse_duration("").is_err());
+        assert!(parse_duration("18446744073709551615h").is_err());
     }
 
     #[test]
@@ -509,6 +549,7 @@ mod tests {
                 "o:errorDetails": [{"detail": " gone ", "o:errorCode": "NONEXISTENT_ID"}]
             })),
             location: None,
+            text: None,
         };
         assert_eq!(
             failed_outcome(response),

@@ -20,6 +20,9 @@ pub struct NsResponse {
     pub status: u16,
     pub body: Option<Value>,
     pub location: Option<String>,
+    /// The body text when it is not JSON (an HTML gateway page, plain text), so an error built
+    /// from this response still carries it; `None` when `body` parsed.
+    pub text: Option<String>,
 }
 
 impl NsClient {
@@ -147,11 +150,13 @@ impl NsClient {
             } else {
                 serde_json::from_str(&raw).ok()
             };
+            let text = parsed.is_none().then(|| raw.clone());
             return Ok((
                 NsResponse {
                     status: status.as_u16(),
                     body: parsed,
                     location,
+                    text,
                 },
                 raw,
             ));
@@ -169,10 +174,11 @@ impl NsResponse {
     /// [`NsClient::request`] would have returned for it.
     #[must_use]
     pub fn into_api_error(self) -> CliError {
-        let raw = self
-            .body
-            .as_ref()
-            .map_or_else(String::new, ToString::to_string);
+        let raw = match (&self.body, self.text) {
+            (_, Some(text)) => text,
+            (Some(body), None) => body.to_string(),
+            (None, None) => String::new(),
+        };
         api_error(self.status, self.body, raw)
     }
 }

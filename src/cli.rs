@@ -1310,10 +1310,15 @@ async fn wait_batch(
 }
 
 fn batch_deadline(timeout: Option<&str>) -> Result<Option<std::time::Instant>, CliError> {
-    Ok(timeout
+    timeout
         .map(batch::parse_duration)
         .transpose()?
-        .map(|duration| std::time::Instant::now() + duration))
+        .map(|duration| {
+            std::time::Instant::now()
+                .checked_add(duration)
+                .ok_or_else(|| CliError::Usage("--timeout is too large".into()))
+        })
+        .transpose()
 }
 
 async fn drive_batch(
@@ -1370,11 +1375,7 @@ async fn dispatch_job(cli: &Cli, action: &JobAction) -> Result<serde_json::Value
         JobAction::Status { job_id } => job::status(&context.client, job_id).await,
         JobAction::Tasks { job_id } => job::tasks(&context.client, job_id).await,
         JobAction::Wait { job_id, timeout } => {
-            let deadline = timeout
-                .as_deref()
-                .map(batch::parse_duration)
-                .transpose()?
-                .map(|duration| std::time::Instant::now() + duration);
+            let deadline = batch_deadline(timeout.as_deref())?;
             job::wait(&context.client, job_id, deadline).await
         }
         JobAction::Result { job_id, task } => {

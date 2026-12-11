@@ -356,7 +356,9 @@ impl JournalStore {
         std::fs::create_dir_all(&self.dir).map_err(|io_error| {
             CliError::Usage(format!("cannot create {}: {io_error}", self.dir.display()))
         })?;
-        let temp_path = path.with_extension("tmp");
+        // Per-process temp name: two drivers of one run (a `batch wait` beside the original)
+        // must not rename each other's temp file away and fail with ENOENT.
+        let temp_path = path.with_extension(format!("{}.tmp", std::process::id()));
         std::fs::write(&temp_path, text)
             .and_then(|()| std::fs::rename(&temp_path, path))
             .map_err(|io_error| {
