@@ -361,8 +361,9 @@ async fn submit_chunk(
         ChunkInput::Records(records) => {
             headers.push(("Content-Type", COLLECTION_CONTENT_TYPE));
             let query = replace
-                .map(|sublists| vec![("replace", sublists)])
-                .unwrap_or_default();
+                .into_iter()
+                .map(|sublists| ("replace", sublists))
+                .collect();
             (query, Some(json!({ "items": records })))
         }
         ChunkInput::Ids(ids) => (vec![("ids", ids.join(","))], None),
