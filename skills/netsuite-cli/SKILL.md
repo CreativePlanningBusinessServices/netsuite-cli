@@ -104,7 +104,8 @@ have that pair, answer `N`; everything except `saved-search run` works without i
 - **Sublists:** send them in `--data` as nested `{"items": [...]}`. On update,
   keyed lines merge by key and non-keyed lines append; `--replace item` (on
   `record create` or `record update`, comma-separated for several) swaps in
-  exactly the lines you send. Delete a sublist with
+  exactly the lines you send. For more than ~5 records use `batch update` /
+  `batch upsert` with the same `--replace` (see **Batch**). Delete a sublist with
   `--data '{"item":{"items":[]}}' --replace item` — fails if the sublist is
   mandatory.
 - **Subrecords:** nest them inside their parent sublist line in `--data`
@@ -144,6 +145,7 @@ parallel fan-out uses them all up. Then the user's integrations, scripts and col
 netsuite-cli batch create <type> --data @records.jsonl --no-wait
 netsuite-cli batch update <type> --data '[{"id":42,"email":"a@b.co"},{"externalId":"X-1","phone":"555"}]' --no-wait
 netsuite-cli batch upsert <type> --data @rows.json --no-wait        # every item needs externalId
+netsuite-cli batch update projectTask --data @tasks.jsonl --replace assignee --no-wait   # replace sublists
 netsuite-cli batch delete <type> --ids 101,102,eid:X-7 --no-wait    # or --ids @ids.txt / --ids -
 netsuite-cli batch create <type> --data @records.jsonl --dry-run    # validate + plan, sends nothing
 netsuite-cli batch wait <runId> --timeout 90s                       # drive the run to completion
@@ -182,6 +184,13 @@ Behavior to keep in mind:
 - `update` = PATCH: each item needs `id` or `externalId`, and an unknown `externalId` **fails**
   (`NONEXISTENT_EXTERNAL_ID`) rather than creating a record. Use `upsert` (PUT, `externalId`
   required) to create-or-update.
+- **Replacing sublists in bulk: `batch update|upsert ... --replace <sublist,...>`**, the batch
+  form of `record update --replace`. Never fall back to a `record update --replace` loop.
+  Without `--replace`, keyed lines merge and unkeyed lines append, so re-sending a record's lines
+  (projectTask `assignee`, invoice `item`/`taxDetails`) duplicates them. With it, the listed
+  sublists hold exactly the lines each item sends (`{"items":[]}` empties one). It applies to
+  every record in the run, so split the input into separate runs if only some records should
+  replace. `--dry-run` shows it as `"query":{"replace":...}`, and `batch wait` keeps it.
 - Unknown field names are silently ignored by NetSuite (`propertyNameValidation: WARNING`). A
   typo'd field "succeeds" without changing anything, so check field names with `describe <type>`
   first.

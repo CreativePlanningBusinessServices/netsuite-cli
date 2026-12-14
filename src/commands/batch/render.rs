@@ -408,6 +408,7 @@ mod tests {
                 fail_fast: false,
                 concurrency: 2,
                 detailed_progress: false,
+                replace: None,
             },
             ChunkInput::Ids((0..150).map(|id| id.to_string()).collect()),
         );

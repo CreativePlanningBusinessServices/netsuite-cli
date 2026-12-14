@@ -412,6 +412,7 @@ Sublists ride along in `--data` as nested `{"items": [...]}` objects. On
 `update`, keyed sublist lines merge by key and non-keyed lines append; pass
 `--replace <sublist,...>` (on `create` or `update`) to swap in exactly the lines
 you send — with an empty `items` array (or `null`) that deletes the sublist.
+For many records, `batch update`/`batch upsert` take the same `--replace`.
 Subrecords nest inside their parent line the same way (e.g.
 `addressbookaddress` inside an `addressbook` item); read one directly with
 `record get <type> <id> --sub <sublist>/<lineId>/<subrecord>`, or inline all of
@@ -508,8 +509,8 @@ $ echo $?
 | Subcommand | Method | Input |
 |---|---|---|
 | `batch create <type> --data …` | POST | record bodies |
-| `batch update <type> --data …` | PATCH | each item needs `id` or `externalId` (an unknown `externalId` fails, it does not create) |
-| `batch upsert <type> --data …` | PUT | each item needs `externalId`, which is checked before sending |
+| `batch update <type> --data … [--replace <sublists>]` | PATCH | each item needs `id` or `externalId` (an unknown `externalId` fails, it does not create) |
+| `batch upsert <type> --data … [--replace <sublists>]` | PUT | each item needs `externalId`, which is checked before sending |
 | `batch delete <type> --ids …` | DELETE | ids separated by commas, spaces, or newlines, or a JSON array; `eid:<externalId>` works |
 | `batch wait <runId>` | — | resume a run, or re-read a finished run's result |
 | `batch watch <runId>` | — | live human-readable progress (see below) |
@@ -532,6 +533,13 @@ $ echo $?
   chunk resends its own idempotency key, so a chunk is never submitted twice. Only one process
   drives a run at a time: a `batch wait` on a run that is still being driven exits with a usage
   error (exit 2) and points at `batch watch`.
+- **Replacing sublists:** `--replace <sublist,...>` on `batch update` or `batch upsert` works
+  like `record update --replace`: the listed sublists end up holding exactly the lines each record
+  sends, instead of keyed lines merging and unkeyed lines appending. It applies to every record in
+  the run (NetSuite takes it as `?replace=` on the collection request and applies it to each item),
+  shows in `--dry-run` as `"query":{"replace":…}`, and is saved in the journal, so `batch wait`
+  keeps it. Without it, re-sending lines that already exist (projectTask `assignee`, invoice
+  `item`) adds duplicates.
 - **Other flags:** `--parallel` asks NetSuite to process a chunk's records in parallel.
   `--fail-fast` stops submitting new chunks after the first failure. `--dry-run` validates the
   input and prints the planned requests without sending anything.
@@ -554,6 +562,8 @@ NetSuite behaviors the design depends on, verified live:
   chunks.
 - While a job runs, a task's result can be read as soon as that task finishes; an unfinished task
   answers 404 `OPERATION_NOT_FINISHED`. Sequential tasks finish in input order.
+- Query parameters on the collection request (such as `replace`) are copied to every record's
+  request, for PATCH and for PUT (including a PUT that creates the record).
 - Batches still fire per-record user event scripts.
 
 ### `job` — asynchronous requests (`Prefer: respond-async`)
