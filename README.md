@@ -5,9 +5,9 @@ Every subcommand takes explicit, typed flags (no interactive prompts beyond one-
 setup), emits a single JSON value on stdout on success, and reports failures as a single JSON
 object on stderr with a predictable exit code — so an agent can invoke it, parse the result, and
 branch on outcome without screen-scraping. It covers record CRUD and special operations
-(transform, form previews, select options, attach/detach), SuiteQL, RESTlets, metadata
-discovery, system endpoints, async jobs, and raw passthrough requests against any number of
-NetSuite accounts, switching between them with one flag.
+(transform, form previews, select options, attach/detach), bulk batch writes, SuiteQL,
+RESTlets, metadata discovery, system endpoints, async jobs, and raw passthrough requests against
+any number of NetSuite accounts, switching between them with one flag.
 
 ## Quick start for AI agents
 
@@ -488,6 +488,74 @@ $ netsuite-cli raw GET /services/rest/record/v1/customer/1234
 Escape hatch for anything not covered by a dedicated subcommand — repeatable `--query key=value`
 and `--header 'Name: value'`, plus `--data` for the body.
 
+### `batch` — bulk create/update/upsert/delete
+
+For more than a handful of records, use `batch` instead of looping `record create/update/delete`.
+Each `record` call holds one of the account's concurrency slots (`system governance-limits`; a
+small account may have only 5). `batch` splits the input into chunks of ≤100 records, submits each
+chunk as one async job, and keeps at most `--concurrency` jobs (default 2) in flight. It polls with
+backoff and collects every record's outcome before returning.
+
+```bash
+$ netsuite-cli batch create customer --data @customers.jsonl      # JSON array, {"items":[…]}, or JSON Lines
+{"event":"started","runId":"ba336223e","records":250,"chunks":3,"journal":"…","watch":"netsuite-cli batch watch ba336223e"}   # stderr
+{"runId":"ba336223e","op":"create","recordType":"customer","state":"completed","total":250,"succeeded":248,"failed":2,"pending":0,
+ "ids":["412","413",…],"failures":[{"index":17,"ref":"eid:ACME-17","status":400,"code":"INVALID_VALUE","detail":"…"}]}
+$ echo $?
+5
+```
+
+| Subcommand | Method | Input |
+|---|---|---|
+| `batch create <type> --data …` | POST | record bodies |
+| `batch update <type> --data …` | PATCH | each item needs `id` or `externalId` (an unknown `externalId` fails, it does not create) |
+| `batch upsert <type> --data …` | PUT | each item needs `externalId`, which is checked before sending |
+| `batch delete <type> --ids …` | DELETE | ids separated by commas, spaces, or newlines, or a JSON array; `eid:<externalId>` works |
+| `batch wait <runId>` | — | resume a run, or re-read a finished run's result |
+| `batch watch <runId>` | — | live human-readable progress (see below) |
+
+`--data`/`--ids` take the value inline, from `@file`, or from `-` (stdin).
+
+- **Result:** `ids` lists record ids in input order, so you can chain the next step without
+  re-querying. `null` means the record has no id: it failed, hasn't finished or been submitted yet
+  (`pending`, or `--fail-fast` stopped the run), or NetSuite returned none. `failures[].index`
+  says which ones failed. `ids` is left out for delete and for runs over 500 records. `failures`
+  shows up to 50 entries. `--output results.jsonl` writes every record's outcome, one line each.
+- **Exit codes:** `0` means every record succeeded; `5` means some failed (summary on stdout);
+  `6` means records are still pending.
+- **Long runs:** `--timeout 90s` stops waiting and exits `6`, with `"next":"netsuite-cli batch
+  wait <runId>"` in the summary. The jobs keep running in NetSuite, and `batch wait` picks the run
+  back up. Use this when your tool calls have a time limit. `--no-wait` submits the first chunks
+  and returns immediately.
+- **Resumable:** every state change is written to a journal (under the platform data dir, in
+  `batch/`). If the process is killed, `batch wait <runId>` continues where it stopped. Each
+  chunk resends its own idempotency key, so a chunk is never submitted twice. Only one process
+  drives a run at a time: a `batch wait` on a run that is still being driven exits with a usage
+  error (exit 2) and points at `batch watch`.
+- **Other flags:** `--parallel` asks NetSuite to process a chunk's records in parallel.
+  `--fail-fast` stops submitting new chunks after the first failure. `--dry-run` validates the
+  input and prints the planned requests without sending anything.
+- **Watching live:** `netsuite-cli batch watch <runId>` redraws a progress view (bar, ok/failed
+  counts, ETA, running jobs, recent failures) until the run finishes. It reads only the local
+  status file, so it uses none of NetSuite's concurrency. It's meant for a second terminal while
+  an agent drives the run. Its stdout is human text, not JSON. When a human runs `batch` itself in
+  a terminal, a one-line progress bar is shown on stderr instead.
+- **Detailed progress:** by default `batch` collects results once a whole chunk's job finishes,
+  so the bar counts chunks. `--detailed-progress` (on `batch create/update/upsert/delete`, or on
+  `batch wait` to switch an existing run over) collects each record's result as soon as its task
+  finishes, and the bar counts records. The per-record result requests are the same ones the
+  final collection would make (up to `--concurrency` at a time), just made while the job runs, plus
+  about one extra request per running job per poll.
+
+NetSuite behaviors the design depends on, verified live:
+- Job and task status say `succeeded` even when a record failed. Only each task's result shows
+  the real outcome, which is why `batch` fetches one result per record.
+- A job keeps processing after a failed record. As a result, `--fail-fast` can only stop between
+  chunks.
+- While a job runs, a task's result can be read as soon as that task finishes; an unfinished task
+  answers 404 `OPERATION_NOT_FINISHED`. Sequential tasks finish in input order.
+- Batches still fire per-record user event scripts.
+
 ### `job` — asynchronous requests (`Prefer: respond-async`)
 
 ```bash
@@ -496,6 +564,9 @@ $ netsuite-cli job submit POST /services/rest/record/v1/customer --data '{"compa
 
 $ netsuite-cli job status 9001
 {"completed":true,"id":"9001","progress":100,"task":{"links":[{"rel":"self","href":"..."}]}}
+
+$ netsuite-cli job wait 9001 --timeout 90s      # poll until completed; exit 6 if still running
+{"completed":true,"id":"9001","progress":"succeeded",...}
 
 $ netsuite-cli job result 9001
 {"id":"9002","location":"https://1234567-sb1.suitetalk.api.netsuite.com/services/rest/record/v1/customer/9002"}
@@ -600,9 +671,11 @@ fetched everything).
 stdout carries **only** JSON — one compact value per invocation by default, or indented with the
 global `--pretty` flag. Nothing else (no log lines, no progress text) is written to stdout;
 interactive prompts during `account add`/`account test --reauth` go to stderr so stdout stays
-parseable even mid-login. `--help`/`--version` are the one documented exception: they print
-human-readable text to stdout and exit `0`; every other invocation error (bad flag, missing
-argument, etc.) is JSON on stderr like any other failure below.
+parseable even mid-login. `--help`/`--version` and `batch watch` are the documented exceptions:
+they print human-readable text to stdout (`--help`/`--version` exit `0`). Every other invocation
+error (bad flag, missing argument, etc.) is JSON on stderr like any other failure below. `batch`
+also writes one `{"event":"started",…}` line to stderr before it starts waiting, so a caller
+that gets killed still has the run id.
 
 On failure, stderr gets exactly one JSON object and the process exits non-zero:
 
@@ -612,6 +685,8 @@ On failure, stderr gets exactly one JSON object and the process exits non-zero:
 | `usage`   | Bad CLI invocation (missing flag, invalid JSON, unresolved account, etc.) | — | 2 |
 | `auth`    | Credential/token problem (missing, expired refresh, keychain failure) | — | 3 |
 | `network` | Transport failure (DNS, TLS, timeout, connection refused) | — | 4 |
+| `partial` | `batch` finished (or was stopped by `--fail-fast`) and some records failed; the full summary is on **stdout** | — | 5 |
+| `pending` | `batch`/`job wait` hit `--timeout` (or `--no-wait`) with work still running; summary on **stdout**; resume with `batch wait <runId>` | — | 6 |
 
 Every error object also has `message`. Success is always exit code `0`.
 
