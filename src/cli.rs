@@ -294,23 +294,31 @@ pub enum BatchAction {
     },
     /// Update existing records (PATCH); each item needs "id" or "externalId"
     #[command(
-        after_help = "Example: netsuite-cli batch update customer --data '[{\"id\":42,\"email\":\"a@b.co\"}]'\n\nAn externalId that does not exist fails that record (NONEXISTENT_EXTERNAL_ID); use upsert to create it."
+        after_help = "Examples:\n  netsuite-cli batch update customer --data '[{\"id\":42,\"email\":\"a@b.co\"}]'\n  netsuite-cli batch update projectTask --data @tasks.jsonl --replace assignee\n\nAn externalId that does not exist fails that record (NONEXISTENT_EXTERNAL_ID); use upsert to create it.\n--replace applies to every record in the run and is kept for `batch wait`."
     )]
     Update {
         record_type: String,
         #[arg(long)]
         data: String,
+        /// Comma-separated sublists to replace with the lines sent, instead of merging into the
+        /// record's existing lines (keyed lines update, unkeyed lines append)
+        #[arg(long)]
+        replace: Option<String>,
         #[command(flatten)]
         run: BatchRunArgs,
     },
     /// Create or update by external id (PUT); each item needs "externalId"
     #[command(
-        after_help = "Example: netsuite-cli batch upsert customer --data '[{\"externalId\":\"ACME-1\",\"companyName\":\"Acme\"}]'"
+        after_help = "Examples:\n  netsuite-cli batch upsert customer --data '[{\"externalId\":\"ACME-1\",\"companyName\":\"Acme\"}]'\n  netsuite-cli batch upsert invoice --data @invoices.json --replace item,taxDetails\n\n--replace applies to every record in the run and is kept for `batch wait`."
     )]
     Upsert {
         record_type: String,
         #[arg(long)]
         data: String,
+        /// Comma-separated sublists to replace with the lines sent, instead of merging into the
+        /// record's existing lines (keyed lines update, unkeyed lines append)
+        #[arg(long)]
+        replace: Option<String>,
         #[command(flatten)]
         run: BatchRunArgs,
     },
@@ -486,6 +494,8 @@ pub enum RecordCrudAction {
         id: String,
         #[arg(long)]
         data: String,
+        /// Comma-separated sublists to replace with the lines sent, instead of merging into the
+        /// record's existing lines (keyed lines update, unkeyed lines append)
         #[arg(long)]
         replace: Option<String>,
     },
@@ -1171,24 +1181,54 @@ async fn dispatch_batch(cli: &Cli, action: &BatchAction) -> Result<serde_json::V
             record_type,
             data,
             run,
-        } => start_batch_records(cli, BatchOp::Create, record_type, data, run).await,
+        } => start_batch_records(cli, BatchOp::Create, record_type, data, None, run).await,
         BatchAction::Update {
             record_type,
             data,
+            replace,
             run,
-        } => start_batch_records(cli, BatchOp::Update, record_type, data, run).await,
+        } => {
+            start_batch_records(
+                cli,
+                BatchOp::Update,
+                record_type,
+                data,
+                replace.as_deref(),
+                run,
+            )
+            .await
+        }
         BatchAction::Upsert {
             record_type,
             data,
+            replace,
             run,
-        } => start_batch_records(cli, BatchOp::Upsert, record_type, data, run).await,
+        } => {
+            start_batch_records(
+                cli,
+                BatchOp::Upsert,
+                record_type,
+                data,
+                replace.as_deref(),
+                run,
+            )
+            .await
+        }
         BatchAction::Delete {
             record_type,
             ids,
             run,
         } => {
             let ids = batch::input::parse_ids(&commands::read_text_arg(ids)?)?;
-            start_batch(cli, BatchOp::Delete, record_type, ChunkInput::Ids(ids), run).await
+            start_batch(
+                cli,
+                BatchOp::Delete,
+                record_type,
+                ChunkInput::Ids(ids),
+                None,
+                run,
+            )
+            .await
         }
         BatchAction::Wait {
             run_id,
@@ -1218,11 +1258,20 @@ async fn start_batch_records(
     op: BatchOp,
     record_type: &str,
     data: &str,
+    replace: Option<&str>,
     run: &BatchRunArgs,
 ) -> Result<serde_json::Value, CliError> {
     let records = batch::input::parse_records(&commands::read_text_arg(data)?)?;
     batch::input::validate_records(op, &records)?;
-    start_batch(cli, op, record_type, ChunkInput::Records(records), run).await
+    start_batch(
+        cli,
+        op,
+        record_type,
+        ChunkInput::Records(records),
+        replace,
+        run,
+    )
+    .await
 }
 
 async fn start_batch(
@@ -1230,11 +1279,12 @@ async fn start_batch(
     op: BatchOp,
     record_type: &str,
     input: ChunkInput,
+    replace: Option<&str>,
     run: &BatchRunArgs,
 ) -> Result<serde_json::Value, CliError> {
     batch::validate_record_type(record_type)?;
     if run.dry_run {
-        return Ok(batch::plan(op, record_type, &input));
+        return Ok(batch::plan(op, record_type, &input, replace));
     }
     let deadline = if run.no_wait {
         Some(std::time::Instant::now())
@@ -1255,6 +1305,7 @@ async fn start_batch(
             fail_fast: run.fail_fast,
             concurrency,
             detailed_progress: run.detailed_progress,
+            replace: replace.map(str::to_string),
         },
         input,
     );

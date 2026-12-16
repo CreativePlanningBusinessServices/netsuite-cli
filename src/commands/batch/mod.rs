@@ -13,6 +13,9 @@
 //! - While a job runs, each task's `/result` is readable as soon as that task finishes; an
 //!   unfinished one answers 404 `OPERATION_NOT_FINISHED`. Sequential tasks finish in input order.
 //! - PUT rejects the whole batch synchronously if any item lacks `externalId`.
+//! - Query parameters on the collection URL are copied to every item's request (the task's
+//!   `/request` shows them under `parameters`), so `?replace=<sublists>` replaces those
+//!   sublists on each PATCH and PUT item, including a PUT that creates the record.
 
 pub mod input;
 pub mod journal;
@@ -94,9 +97,9 @@ pub fn parse_duration(text: &str) -> Result<Duration, CliError> {
 
 /// What `--dry-run` reports: the requests a run would send, without sending them.
 #[must_use]
-pub fn plan(op: BatchOp, record_type: &str, input: &ChunkInput) -> Value {
+pub fn plan(op: BatchOp, record_type: &str, input: &ChunkInput, replace: Option<&str>) -> Value {
     let total = input.len();
-    json!({
+    let mut plan = json!({
         "dryRun": true,
         "op": op.as_str(),
         "recordType": record_type,
@@ -105,7 +108,11 @@ pub fn plan(op: BatchOp, record_type: &str, input: &ChunkInput) -> Value {
         "total": total,
         "chunks": total.div_ceil(journal::CHUNK_SIZE),
         "chunkSize": journal::CHUNK_SIZE,
-    })
+    });
+    if let Some(sublists) = replace {
+        plan["query"] = json!({ "replace": sublists });
+    }
+    plan
 }
 
 /// Drives `journal` until it completes, is stopped by `--fail-fast`, or passes the deadline,
@@ -341,6 +348,7 @@ async fn submit_chunk(
     let parallel = journal.parallel;
     let path = format!("/services/rest/record/v1/{}", journal.record_type);
     let idempotency_key = journal.chunks[index].idempotency_key.clone();
+    let replace = journal.replace.clone();
     let chunk = &mut journal.chunks[index];
     let mut headers: Vec<(&str, &str)> = vec![
         ("Prefer", "respond-async"),
@@ -352,7 +360,11 @@ async fn submit_chunk(
     let (query, body) = match &chunk.input {
         ChunkInput::Records(records) => {
             headers.push(("Content-Type", COLLECTION_CONTENT_TYPE));
-            (vec![], Some(json!({ "items": records })))
+            let query = replace
+                .into_iter()
+                .map(|sublists| ("replace", sublists))
+                .collect();
+            (query, Some(json!({ "items": records })))
         }
         ChunkInput::Ids(ids) => (vec![("ids", ids.join(","))], None),
     };
@@ -656,6 +668,16 @@ mod tests {
             "402"
         );
         assert_eq!(last_path_segment("/async/v1/job/5101/?a=b"), "5101");
+    }
+
+    #[test]
+    fn plan_shows_the_replace_query_only_when_set() {
+        let input = ChunkInput::Records(vec![json!({"id": 1})]);
+        let with_replace = plan(BatchOp::Update, "projectTask", &input, Some("assignee"));
+        assert_eq!(with_replace["query"], json!({"replace": "assignee"}));
+        assert_eq!(with_replace["method"], "PATCH");
+        let without = plan(BatchOp::Update, "projectTask", &input, None);
+        assert!(without.get("query").is_none());
     }
 
     #[test]

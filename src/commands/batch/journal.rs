@@ -7,7 +7,9 @@ use serde_json::Value;
 use super::summary::RunStatus;
 use crate::error::CliError;
 
-pub const JOURNAL_VERSION: u32 = 1;
+/// Bumped when a field is added that a resume must not drop: older binaries ignore unknown
+/// fields, so [`JournalStore::load`] refuses a journal newer than this.
+pub const JOURNAL_VERSION: u32 = 2;
 /// NetSuite's documented per-request batch limit.
 pub const CHUNK_SIZE: usize = 100;
 /// Journals of runs untouched for this long are pruned when a new run starts.
@@ -166,6 +168,9 @@ pub struct Journal {
     /// Collect each record's result as soon as its task finishes, instead of once per chunk.
     #[serde(default)]
     pub detailed_progress: bool,
+    /// Comma-separated sublists sent as `?replace=` on every chunk (update/upsert only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace: Option<String>,
     pub chunks: Vec<Chunk>,
 }
 
@@ -179,6 +184,7 @@ pub struct RunSpec {
     pub fail_fast: bool,
     pub concurrency: usize,
     pub detailed_progress: bool,
+    pub replace: Option<String>,
 }
 
 impl Journal {
@@ -226,6 +232,7 @@ impl Journal {
             created_at: unix_now(),
             halted: false,
             detailed_progress: spec.detailed_progress,
+            replace: spec.replace,
             chunks,
         }
     }
@@ -332,12 +339,20 @@ impl JournalStore {
                 path.display()
             ))
         })?;
-        serde_json::from_str(&text).map_err(|parse_error| {
+        let journal: Journal = serde_json::from_str(&text).map_err(|parse_error| {
             CliError::Usage(format!(
                 "batch journal {} is unreadable: {parse_error}",
                 path.display()
             ))
-        })
+        })?;
+        if journal.version > JOURNAL_VERSION {
+            return Err(CliError::Usage(format!(
+                "batch run '{run_id}' was started by a newer netsuite-cli (journal version {}); \
+                 run `netsuite-cli update` and resume it again",
+                journal.version
+            )));
+        }
+        Ok(journal)
     }
 
     /// # Errors
@@ -504,6 +519,7 @@ mod tests {
             fail_fast: false,
             concurrency: 2,
             detailed_progress: false,
+            replace: None,
         }
     }
 
@@ -546,6 +562,40 @@ mod tests {
         let loaded = store.load(&journal.run_id).unwrap();
         assert_eq!(loaded.chunks[0].input, journal.chunks[0].input);
         assert_eq!(loaded.op, BatchOp::Create);
+    }
+
+    #[test]
+    fn replace_survives_the_store_and_old_journals_load_without_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JournalStore::new(dir.path().to_path_buf());
+        let mut run_spec = spec();
+        run_spec.op = BatchOp::Update;
+        run_spec.replace = Some("assignee".into());
+        let journal = Journal::new(run_spec, ChunkInput::Records(vec![json!({"id": 1})]));
+        store.save(&journal).unwrap();
+        assert_eq!(
+            store.load(&journal.run_id).unwrap().replace.as_deref(),
+            Some("assignee")
+        );
+
+        let mut version_one =
+            serde_json::to_value(Journal::new(spec(), ChunkInput::Ids(vec!["1".into()]))).unwrap();
+        version_one["version"] = json!(1);
+        assert!(version_one.get("replace").is_none());
+        let run_id = version_one["runId"].as_str().unwrap().to_string();
+        std::fs::write(store.journal_path(&run_id), version_one.to_string()).unwrap();
+        assert_eq!(store.load(&run_id).unwrap().replace, None);
+    }
+
+    #[test]
+    fn refuses_a_journal_from_a_newer_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JournalStore::new(dir.path().to_path_buf());
+        let mut journal = Journal::new(spec(), ChunkInput::Ids(vec!["1".into()]));
+        journal.version = JOURNAL_VERSION + 1;
+        store.save(&journal).unwrap();
+        let error = store.load(&journal.run_id).unwrap_err();
+        assert!(error.to_string().contains("newer netsuite-cli"), "{error}");
     }
 
     #[test]

@@ -28,6 +28,7 @@ fn spec(op: BatchOp, fail_fast: bool, concurrency: usize) -> RunSpec {
         fail_fast,
         concurrency,
         detailed_progress: false,
+        replace: None,
     }
 }
 
@@ -683,4 +684,123 @@ fn record_types_that_would_change_the_url_are_refused() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
+}
+
+#[tokio::test]
+async fn update_replace_is_sent_on_every_chunk_including_after_a_resume() {
+    let server = MockServer::start().await;
+    // A PATCH without ?replace= matches nothing, answers 404, and would fail its records.
+    Mock::given(method("PATCH"))
+        .and(path(RECORD_PATH))
+        .and(query_param("replace", "assignee,predecessor"))
+        .respond_with(SequentialJobs {
+            base: server.uri(),
+            next: AtomicUsize::new(81),
+        })
+        .expect(2)
+        .mount(&server)
+        .await;
+    let created_all = |count: usize| -> Vec<(u16, Value, Option<String>)> {
+        (0..count).map(|_| (204, Value::Null, None)).collect()
+    };
+    mount_completed_job(&server, "81", &created_all(100)).await;
+    mount_completed_job(&server, "82", &created_all(50)).await;
+
+    let (_dir, store) = store();
+    let mut run_spec = spec(BatchOp::Update, false, 1);
+    run_spec.replace = Some("assignee,predecessor".into());
+    let mut journal = Journal::new(run_spec, records(150));
+    let error = batch::drive_to_summary(
+        &client_for(&server),
+        &mut journal,
+        &store,
+        &options(1, Some(Instant::now())),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(incomplete(error).0, IncompleteKind::Pending);
+
+    // `batch wait` drives the journal it loads; the second chunk must still replace.
+    let mut resumed = store.load(&journal.run_id).unwrap();
+    assert_eq!(resumed.replace.as_deref(), Some("assignee,predecessor"));
+    let summary = batch::drive_to_summary(
+        &client_for(&server),
+        &mut resumed,
+        &store,
+        &options(1, None),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(summary["succeeded"], 150);
+}
+
+#[tokio::test]
+async fn upsert_replace_is_sent_as_a_collection_query_parameter() {
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .and(path(RECORD_PATH))
+        .and(query_param("replace", "item"))
+        .and(body_partial_json(json!({"items": [{"externalId": "E0"}]})))
+        .respond_with(accepted(&server, "91"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    mount_completed_job(&server, "91", &[created(&server, 7)]).await;
+
+    let (_dir, store) = store();
+    let mut run_spec = spec(BatchOp::Upsert, false, 2);
+    run_spec.replace = Some("item".into());
+    let mut journal = Journal::new(run_spec, records(1));
+    let summary = batch::drive_to_summary(
+        &client_for(&server),
+        &mut journal,
+        &store,
+        &options(2, None),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(summary["ids"], json!(["7"]));
+}
+
+#[test]
+fn dry_run_shows_the_replace_query() {
+    let output = assert_cmd::Command::cargo_bin("netsuite-cli")
+        .unwrap()
+        .env("NETSUITE_ACCOUNT", "no-such-alias")
+        .args([
+            "batch",
+            "update",
+            "projectTask",
+            "--replace",
+            "assignee",
+            "--dry-run",
+            "--data",
+        ])
+        .arg(r#"[{"id":1,"assignee":{"items":[]}}]"#)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let plan: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(plan["method"], "PATCH");
+    assert_eq!(plan["query"], json!({"replace": "assignee"}));
+}
+
+#[test]
+fn replace_is_only_offered_on_update_and_upsert() {
+    for op in ["create", "delete"] {
+        let output = assert_cmd::Command::cargo_bin("netsuite-cli")
+            .unwrap()
+            .args(["batch", op, "customer", "--replace", "item", "--dry-run"])
+            .args(if op == "delete" {
+                ["--ids", "1"]
+            } else {
+                ["--data", "{}"]
+            })
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{op}: {output:?}");
+    }
 }
