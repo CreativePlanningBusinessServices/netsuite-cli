@@ -26,6 +26,10 @@ jobs:
             os: macos-latest
           - target: x86_64-pc-windows-msvc
             os: windows-latest
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -35,10 +39,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
+      - name: Install the musl C compiler
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
       - run: cargo build --release --target ${{ matrix.target }}
+      - name: Smoke test (Linux)
+        if: runner.os == 'Linux'
+        run: scripts/linux-smoke-test.sh target/${{ matrix.target }}/release/netsuite-cli
 
-      - name: Package (macOS)
-        if: runner.os == 'macOS'
+      - name: Package (macOS, Linux)
+        if: runner.os != 'Windows'
         run: |
           cd target/${{ matrix.target }}/release
           zip netsuite-cli-${{ github.ref_name }}-${{ matrix.target }}.zip netsuite-cli

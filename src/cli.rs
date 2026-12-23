@@ -17,7 +17,7 @@ use crate::config::{AuthFlow, Config};
 use crate::context::context_for;
 use crate::error::CliError;
 use crate::output;
-use crate::secrets::{AccountSecrets, KeyringStore, SecretStore, TbaSecrets};
+use crate::secrets::{AccountSecrets, SecretStore, TbaSecrets, open_store};
 
 #[derive(Parser)]
 #[command(
@@ -644,7 +644,7 @@ pub enum AccountAction {
         /// Required for --flow m2m
         #[arg(long = "cert-id")]
         cert_id: Option<String>,
-        /// Required for --flow m2m
+        /// Private key PEM file, or `-` to read the key from stdin. Required for --flow m2m
         #[arg(long)]
         key: Option<PathBuf>,
         /// Loopback listener port for --flow auth-code and the chained SOAP setup (must match
@@ -1473,7 +1473,7 @@ async fn dispatch_saved_search(
             let env_alias = std::env::var("NETSUITE_ACCOUNT").ok();
             let alias = config.resolve_alias(cli.account.as_deref(), env_alias.as_deref())?;
             let account_id = config.accounts[&alias].account_id.clone();
-            let store: Arc<dyn SecretStore> = Arc::new(KeyringStore);
+            let store: Arc<dyn SecretStore> = Arc::from(open_store()?);
             let secrets = ensure_tba_secrets(&alias, store, &config_path, 8899).await?;
             let soap = crate::soap::SoapClient::new(
                 reqwest::Client::new(),
@@ -1578,7 +1578,9 @@ async fn dispatch_account(
     action: &AccountAction,
 ) -> Result<serde_json::Value, CliError> {
     let config_path = crate::config::default_config_path()?;
-    let store: Arc<dyn SecretStore> = Arc::new(KeyringStore);
+    // Opened per command so that listing accounts needs no store, and before any login or prompt
+    // so that nothing is obtained that cannot be saved.
+    let open_shared_store = || open_store().map(Arc::<dyn SecretStore>::from);
     match action {
         AccountAction::Add {
             alias,
@@ -1591,12 +1593,14 @@ async fn dispatch_account(
             paste,
         } => match flow {
             AccountFlowArg::M2m => {
-                let client_id =
-                    resolve_client_id_for_alias(store.as_ref(), alias, client_id.as_deref())?;
+                // Checked before the store is opened, so a bad command line is reported first.
                 let cert_id = require_flag(cert_id.as_deref(), "--flow m2m requires --cert-id")?;
                 let key = key.as_deref().ok_or_else(|| {
                     CliError::Usage("account add --flow m2m requires --key".into())
                 })?;
+                let store = open_shared_store()?;
+                let client_id =
+                    resolve_client_id_for_alias(store.as_ref(), alias, client_id.as_deref())?;
                 let add_result = account::add_m2m(
                     &config_path,
                     store.as_ref(),
@@ -1606,17 +1610,10 @@ async fn dispatch_account(
                     cert_id,
                     key,
                 )?;
-                Ok(offer_soap_setup(
-                    alias,
-                    &config_path,
-                    store.clone(),
-                    *port,
-                    *paste,
-                    add_result,
-                )
-                .await)
+                Ok(offer_soap_setup(alias, &config_path, store, *port, *paste, add_result).await)
             }
             AccountFlowArg::AuthCode => {
+                let store = open_shared_store()?;
                 let client_id =
                     resolve_client_id_for_alias(store.as_ref(), alias, client_id.as_deref())?;
                 let add_result = account::add_auth_code(
@@ -1629,15 +1626,7 @@ async fn dispatch_account(
                     *paste,
                 )
                 .await?;
-                Ok(offer_soap_setup(
-                    alias,
-                    &config_path,
-                    store.clone(),
-                    *port,
-                    *paste,
-                    add_result,
-                )
-                .await)
+                Ok(offer_soap_setup(alias, &config_path, store, *port, *paste, add_result).await)
             }
         },
         AccountAction::Login {
@@ -1648,7 +1637,7 @@ async fn dispatch_account(
         } => {
             account_login(
                 &config_path,
-                store,
+                open_shared_store()?,
                 alias,
                 account_id.as_deref(),
                 client_id.as_deref(),
@@ -1658,7 +1647,9 @@ async fn dispatch_account(
         }
         AccountAction::List => account::list(&config_path),
         AccountAction::SetDefault { alias } => account::set_default(&config_path, alias),
-        AccountAction::Remove { alias } => account::remove(&config_path, store.as_ref(), alias),
+        AccountAction::Remove { alias } => {
+            account::remove(&config_path, open_store()?.as_ref(), alias)
+        }
         AccountAction::Test {
             alias,
             reauth,
@@ -1666,12 +1657,20 @@ async fn dispatch_account(
             paste,
         } => {
             let requested_alias = alias.as_deref().or(cli.account.as_deref());
-            account_test(&config_path, store, requested_alias, *reauth, *port, *paste).await
+            account_test(
+                &config_path,
+                open_shared_store()?,
+                requested_alias,
+                *reauth,
+                *port,
+                *paste,
+            )
+            .await
         }
         AccountAction::SoapAuth { alias, port, paste } => {
-            account::soap_auth(&config_path, store.clone(), alias, *port, *paste).await
+            account::soap_auth(&config_path, open_shared_store()?, alias, *port, *paste).await
         }
-        AccountAction::Cert { action } => dispatch_cert(cli, action, store).await,
+        AccountAction::Cert { action } => dispatch_cert(cli, action).await,
     }
 }
 
@@ -1722,11 +1721,7 @@ async fn account_test(
     account::test(&context.client, &resolved_alias).await
 }
 
-async fn dispatch_cert(
-    cli: &Cli,
-    action: &CertAction,
-    store: Arc<dyn SecretStore>,
-) -> Result<serde_json::Value, CliError> {
+async fn dispatch_cert(cli: &Cli, action: &CertAction) -> Result<serde_json::Value, CliError> {
     match action {
         CertAction::Generate {
             key_out,
@@ -1737,8 +1732,11 @@ async fn dispatch_cert(
         } => cert::generate(key_out, cert_out, *days, common_name, *force),
         CertAction::List { client_id } => {
             let context = context_for(cli.account.as_deref())?;
-            let client_id =
-                resolve_client_id_for_alias(store.as_ref(), &context.alias, client_id.as_deref())?;
+            let client_id = resolve_client_id_for_alias(
+                open_store()?.as_ref(),
+                &context.alias,
+                client_id.as_deref(),
+            )?;
             cert::list(&context.client, &context.restlet_base, &client_id).await
         }
         CertAction::Upload {
@@ -1760,8 +1758,11 @@ async fn dispatch_cert(
                 context.role_id.as_deref(),
                 &context.alias,
             )?;
-            let client_id =
-                resolve_client_id_for_alias(store.as_ref(), &context.alias, client_id.as_deref())?;
+            let client_id = resolve_client_id_for_alias(
+                open_store()?.as_ref(),
+                &context.alias,
+                client_id.as_deref(),
+            )?;
             cert::upload(
                 &context.client,
                 &context.restlet_base,
@@ -1777,8 +1778,11 @@ async fn dispatch_cert(
             client_id,
         } => {
             let context = context_for(cli.account.as_deref())?;
-            let client_id =
-                resolve_client_id_for_alias(store.as_ref(), &context.alias, client_id.as_deref())?;
+            let client_id = resolve_client_id_for_alias(
+                open_store()?.as_ref(),
+                &context.alias,
+                client_id.as_deref(),
+            )?;
             cert::revoke(
                 &context.client,
                 &context.restlet_base,

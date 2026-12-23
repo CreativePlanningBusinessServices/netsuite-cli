@@ -218,6 +218,9 @@ Behavior to keep in mind:
 
 - stdout is ALWAYS machine JSON; `--pretty` is for humans. Only `--help` /
   `--version` and `batch watch` (a human's live view; don't run it yourself) print human text.
+- Linux (containers, cloud sessions): credentials are only kept when `NETSUITE_CLI_SECRET_STORE=file`
+  is set; without it, `auth` errors name the variable. It stores them unencrypted, so ask the user
+  before setting it yourself. For unattended use, pipe an M2M key: `account add ... --flow m2m --key -`.
 - Windows: use EC P-256 keys — RSA PEMs exceed the Windows credential store
   size limit and `account add` will reject them.
 - `raw GET /services/rest/record/v1/metadata-catalog --query select=<type>`

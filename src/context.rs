@@ -7,7 +7,7 @@ use crate::auth::m2m::{M2mConfig, M2mProvider};
 use crate::client::NsClient;
 use crate::config::{AuthFlow, Config};
 use crate::error::CliError;
-use crate::secrets::{AccountSecrets, KeyringStore, SecretStore};
+use crate::secrets::{AccountSecrets, SecretStore, open_store};
 
 pub const M2M_DEFAULT_SCOPES: &[&str] = &["rest_webservices", "restlets"];
 
@@ -35,8 +35,10 @@ pub struct AccountContext {
 pub fn context_for(alias_flag: Option<&str>) -> Result<AccountContext, CliError> {
     let config = Config::load(&crate::config::default_config_path()?)?;
     let env_alias = std::env::var("NETSUITE_ACCOUNT").ok();
-    let store: Arc<dyn SecretStore> = Arc::new(KeyringStore);
-    context_from(&config, alias_flag, env_alias.as_deref(), store)
+    // Resolved before the store is opened, so an unknown alias is reported as such everywhere.
+    let alias = config.resolve_alias(alias_flag, env_alias.as_deref())?;
+    let store: Arc<dyn SecretStore> = Arc::from(open_store()?);
+    context_from(&config, Some(&alias), None, store)
 }
 
 /// Core of `context_for` with the config and secret store injected, so the alias resolution

@@ -125,7 +125,11 @@ fn build_updater() -> Result<Box<dyn self_update::update::ReleaseUpdate>, CliErr
         .repo_owner(REPO_OWNER)
         .repo_name(REPO_NAME)
         .bin_name("netsuite-cli")
+        // self_update otherwise prints progress to stdout and asks "[Y/n]" on stdin, which
+        // would corrupt the JSON output and hang unattended runs.
+        .show_output(false)
         .show_download_progress(false)
+        .no_confirm(true)
         .current_version(env!("CARGO_PKG_VERSION"));
     // The repo is private, so listing/downloading releases needs a token
     // (a GitHub PAT with `repo` scope, or `gh auth token`).
@@ -140,6 +144,38 @@ fn build_updater() -> Result<Box<dyn self_update::update::ReleaseUpdate>, CliErr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_picks_the_release_asset_for_this_platform() {
+        let release = self_update::update::Release {
+            assets: [
+                "aarch64-apple-darwin",
+                "aarch64-unknown-linux-musl",
+                "x86_64-apple-darwin",
+                "x86_64-pc-windows-msvc",
+                "x86_64-unknown-linux-musl",
+            ]
+            .map(|target| self_update::update::ReleaseAsset {
+                name: format!("netsuite-cli-v9.9.9-{target}.zip"),
+                download_url: String::new(),
+            })
+            .to_vec(),
+            ..Default::default()
+        };
+        let platform = if cfg!(target_os = "macos") {
+            "apple-darwin"
+        } else if cfg!(windows) {
+            "pc-windows-msvc"
+        } else {
+            "unknown-linux-musl"
+        };
+        let expected = format!(
+            "netsuite-cli-v9.9.9-{}-{platform}.zip",
+            std::env::consts::ARCH
+        );
+        let picked = release.asset_for(self_update::get_target(), None);
+        assert_eq!(picked.map(|asset| asset.name), Some(expected));
+    }
 
     #[test]
     fn update_available_treats_v_prefixed_equal_versions_as_no_update() {
