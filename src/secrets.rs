@@ -136,6 +136,11 @@ pub fn open_store() -> Result<Box<dyn SecretStore>, CliError> {
     store_for(choice.as_deref(), &default_config_path()?)
 }
 
+/// Whether `NETSUITE_CLI_SECRET_STORE` leaves the OS credential store, and so its limits, in use.
+pub(crate) fn os_store_selected() -> bool {
+    std::env::var(STORE_ENV).map_or(true, |choice| choice.trim() != "file")
+}
+
 fn store_for(choice: Option<&str>, config_path: &Path) -> Result<Box<dyn SecretStore>, CliError> {
     match choice.map(str::trim) {
         None | Some("" | "keyring") => {

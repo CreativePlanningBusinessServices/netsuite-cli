@@ -12,7 +12,7 @@ use crate::auth::tba;
 use crate::client::NsClient;
 use crate::config::{AccountEntry, AuthFlow, Config};
 use crate::error::CliError;
-use crate::secrets::{AccountSecrets, CachedToken, SecretStore, TbaSecrets};
+use crate::secrets::{AccountSecrets, CachedToken, SecretStore, TbaSecrets, os_store_selected};
 
 /// Registers `alias` for M2M (certificate) auth: validates the private key, writes the config
 /// entry, and stores the credentials in the secret store.
@@ -45,7 +45,10 @@ pub fn add_m2m(
             "cannot serialize M2M credentials: {serialize_error}"
         ))
     })?;
-    if cfg!(windows) && exceeds_windows_credential_limit(serialized_secrets.len()) {
+    if cfg!(windows)
+        && os_store_selected()
+        && exceeds_windows_credential_limit(serialized_secrets.len())
+    {
         return Err(CliError::Usage(format!(
             "this M2M credential is {} bytes serialized, which exceeds Windows Credential \
              Manager's ~2560-byte (UTF-16) blob limit; use an EC P-256 key instead of RSA \
