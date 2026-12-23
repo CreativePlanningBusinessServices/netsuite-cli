@@ -54,6 +54,11 @@ quick-xml = "0.37"
 rpassword = { version = "7", optional = true }
 futures-util = "0.3"
 
+# Also trust the system CA store: cloud sandboxes and corporate networks often route HTTPS through
+# a proxy whose certificate only the system store knows.
+[target.'cfg(target_os = "linux")'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }
+
 [dev-dependencies]
 wiremock = "0.6"
 tempfile = "3"
