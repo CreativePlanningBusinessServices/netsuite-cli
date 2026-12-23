@@ -11,6 +11,7 @@ pub mod saved_search;
 pub mod skill;
 pub mod suiteql;
 pub mod system;
+#[cfg(feature = "self-update")]
 pub mod update;
 
 use std::io::Read;

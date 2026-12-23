@@ -12,7 +12,6 @@ use crate::commands::batch::summary::RunStatus;
 use crate::commands::describe::MetadataFormat;
 use crate::commands::{
     self, account, batch, cert, config_cmd, describe, job, raw, record, restlet, suiteql, system,
-    update,
 };
 use crate::config::{AuthFlow, Config};
 use crate::context::context_for;
@@ -127,6 +126,7 @@ Exit codes: 0 all succeeded, 5 some records failed (summary on stdout), 6 still 
         action: SystemAction,
     },
     /// Check for or install the latest release from GitHub
+    #[cfg(feature = "self-update")]
     #[command(after_help = "Examples:\n  netsuite-cli update --check\n  netsuite-cli update")]
     Update {
         /// Only report whether a newer release is available; do not install it
@@ -878,7 +878,8 @@ async fn dispatch(cli: &Cli) -> Result<serde_json::Value, CliError> {
                 SystemAction::GovernanceLimits => system::governance_limits(&context.client).await,
             }
         }
-        Command::Update { check, no_skill } => update::run(*check, *no_skill).await,
+        #[cfg(feature = "self-update")]
+        Command::Update { check, no_skill } => commands::update::run(*check, *no_skill).await,
         Command::Skill { action } => match action {
             SkillAction::Install { dir } => commands::skill::install(dir.as_deref()),
         },
@@ -2321,6 +2322,7 @@ mod tests {
         assert_eq!(dir, Some(PathBuf::from("/tmp/x")));
     }
 
+    #[cfg(feature = "self-update")]
     #[test]
     fn update_parses_no_skill_flag() {
         let cli = Cli::try_parse_from(["netsuite-cli", "update", "--no-skill"]).unwrap();

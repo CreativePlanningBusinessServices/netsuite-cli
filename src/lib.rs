@@ -1,6 +1,7 @@
 pub mod account;
 pub mod auth;
 pub mod builtin;
+#[cfg(feature = "cli")]
 pub mod cli;
 pub mod client;
 pub mod commands;

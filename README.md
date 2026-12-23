@@ -754,6 +754,25 @@ $ netsuite-cli skill install --dir ~/.config/claude/skills/netsuite-cli
 skill-unaware binary, so that hop refreshes only the binary — automatic from the next version, or
 run `skill install` once to bootstrap.
 
+## Using the crate as a library
+
+The command-line pieces are cargo features, both on by default:
+
+| Feature | Adds | Dependencies |
+|---|---|---|
+| `cli` | the `netsuite-cli` binary, the `cli` module, and the hidden consumer-secret prompt | `clap`, `rpassword` |
+| `self-update` | the `update` command (turns on `cli`) | `self_update` |
+
+To use only the library (auth, keychain storage, the REST and SOAP clients, and the `commands`
+functions), turn them off:
+
+```toml
+[dependencies]
+netsuite-cli = { git = "https://github.com/CreativePlanningBusinessServices/netsuite-cli", rev = "<commit>", default-features = false }
+```
+
+For a binary without the `update` command, build with `--no-default-features --features cli`.
+
 ## Development
 
 ```bash
@@ -770,6 +789,9 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 ```
+
+CI also runs clippy and the tests with `--no-default-features` and with
+`--no-default-features --features cli`.
 
 ### Live smoke tests
 

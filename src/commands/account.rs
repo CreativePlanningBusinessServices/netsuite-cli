@@ -311,8 +311,8 @@ pub async fn soap_auth(
 /// # Errors
 ///
 /// Returns [`CliError::Auth`] if the secret store fails, if no consumer pair is available from
-/// the environment or the store and `interactive` is false, or if reading the prompted key or
-/// secret fails.
+/// the environment or the store and `interactive` is false (or the `cli` feature, which provides
+/// the prompt, is off), or if reading the prompted key or secret fails.
 pub fn resolve_consumer_pair(
     store: &dyn SecretStore,
     alias: &str,
@@ -330,13 +330,23 @@ pub fn resolve_consumer_pair(
     if let Some(stored) = store.get_tba(alias)? {
         return Ok((stored.consumer_key, stored.consumer_secret));
     }
-    if !interactive {
-        return Err(CliError::Auth(format!(
-            "no TBA consumer credentials for '{alias}': set NETSUITE_CLI_TBA_CONSUMER_KEY and \
-             NETSUITE_CLI_TBA_CONSUMER_SECRET, or run `netsuite-cli account soap-auth {alias}` \
-             in an interactive terminal"
-        )));
+    if interactive {
+        prompt_consumer_pair(alias)
+    } else {
+        Err(missing_consumer_pair(alias))
     }
+}
+
+fn missing_consumer_pair(alias: &str) -> CliError {
+    CliError::Auth(format!(
+        "no TBA consumer credentials for '{alias}': set NETSUITE_CLI_TBA_CONSUMER_KEY and \
+         NETSUITE_CLI_TBA_CONSUMER_SECRET, or run `netsuite-cli account soap-auth {alias}` \
+         in an interactive terminal"
+    ))
+}
+
+#[cfg(feature = "cli")]
+fn prompt_consumer_pair(_alias: &str) -> Result<(String, String), CliError> {
     eprint!("Integration record consumer key (client id): ");
     let mut consumer_key = String::new();
     std::io::stdin()
@@ -352,6 +362,13 @@ pub fn resolve_consumer_pair(
         consumer_key.trim().to_string(),
         consumer_secret.trim().to_string(),
     ))
+}
+
+/// Without the `cli` feature there is no hidden prompt, so an interactive caller gets the same
+/// error as a non-interactive one.
+#[cfg(not(feature = "cli"))]
+fn prompt_consumer_pair(alias: &str) -> Result<(String, String), CliError> {
+    Err(missing_consumer_pair(alias))
 }
 
 /// Lists the registered accounts, marking the default.

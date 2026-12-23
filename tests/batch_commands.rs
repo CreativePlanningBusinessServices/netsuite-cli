@@ -637,6 +637,7 @@ async fn parallel_runs_send_the_batch_processing_preference() {
     .unwrap();
 }
 
+#[cfg(feature = "cli")]
 #[test]
 fn dry_run_prints_the_plan_without_an_account() {
     let output = assert_cmd::Command::cargo_bin("netsuite-cli")
@@ -662,6 +663,7 @@ fn dry_run_prints_the_plan_without_an_account() {
     );
 }
 
+#[cfg(feature = "cli")]
 #[test]
 fn upsert_without_external_ids_is_a_usage_error_before_any_request() {
     let output = assert_cmd::Command::cargo_bin("netsuite-cli")
@@ -676,6 +678,7 @@ fn upsert_without_external_ids_is_a_usage_error_before_any_request() {
     assert!(error["message"].as_str().unwrap().contains("index 1"));
 }
 
+#[cfg(feature = "cli")]
 #[test]
 fn record_types_that_would_change_the_url_are_refused() {
     let output = assert_cmd::Command::cargo_bin("netsuite-cli")
@@ -765,6 +768,7 @@ async fn upsert_replace_is_sent_as_a_collection_query_parameter() {
     assert_eq!(summary["ids"], json!(["7"]));
 }
 
+#[cfg(feature = "cli")]
 #[test]
 fn dry_run_shows_the_replace_query() {
     let output = assert_cmd::Command::cargo_bin("netsuite-cli")
@@ -788,6 +792,7 @@ fn dry_run_shows_the_replace_query() {
     assert_eq!(plan["query"], json!({"replace": "assignee"}));
 }
 
+#[cfg(feature = "cli")]
 #[test]
 fn replace_is_only_offered_on_update_and_upsert() {
     for op in ["create", "delete"] {
