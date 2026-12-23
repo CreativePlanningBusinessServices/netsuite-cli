@@ -32,12 +32,7 @@ pub fn add_m2m(
     cert_id: &str,
     key_path: &Path,
 ) -> Result<Value, CliError> {
-    let private_key_pem = std::fs::read_to_string(key_path).map_err(|read_error| {
-        CliError::Usage(format!(
-            "cannot read key file {}: {read_error}",
-            key_path.display()
-        ))
-    })?;
+    let private_key_pem = read_private_key(key_path)?;
     validate_m2m_key(client_id, cert_id, &private_key_pem)?;
 
     let secrets = AccountSecrets::M2m {
@@ -69,6 +64,24 @@ pub fn add_m2m(
     // credentials being served until it expires or 401s.
     store.delete_token(alias)?;
     Ok(json!({"alias": alias, "accountId": account_id, "flow": "m2m"}))
+}
+
+/// Reads the PEM from `key_path`, or from stdin when it is `-`, so that a key can come straight from
+/// a secret manager without touching the disk.
+fn read_private_key(key_path: &Path) -> Result<String, CliError> {
+    if key_path == Path::new("-") {
+        return std::io::read_to_string(std::io::stdin()).map_err(|read_error| {
+            CliError::Usage(format!(
+                "cannot read the private key from stdin: {read_error}"
+            ))
+        });
+    }
+    std::fs::read_to_string(key_path).map_err(|read_error| {
+        CliError::Usage(format!(
+            "cannot read key file {}: {read_error}",
+            key_path.display()
+        ))
+    })
 }
 
 /// Windows Credential Manager (the backend `keyring` uses on Windows) caps blobs at 2560 bytes
