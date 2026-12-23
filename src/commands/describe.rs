@@ -6,7 +6,8 @@ use serde_json::{Value, json};
 use crate::client::NsClient;
 use crate::error::CliError;
 
-#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 pub enum MetadataFormat {
     Schema,
     Openapi,

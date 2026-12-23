@@ -30,3 +30,37 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
+
+  # The default build turns every feature on, so check the reduced feature sets separately.
+  features:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: library only
+            flags: --no-default-features
+            excluded: clap self_update rpassword
+          - name: cli without self-update
+            flags: --no-default-features --features cli
+            excluded: self_update
+    name: features (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check that excluded dependencies are absent
+        run: |
+          tree=$(cargo tree --locked -e normal --prefix none ${{ matrix.flags }})
+          for name in ${{ matrix.excluded }}; do
+            if grep -q "^$name v" <<< "$tree"; then
+              echo "::error::$name is still in the dependency tree"
+              exit 1
+            fi
+          done
+      # Without --all-targets, so dev-dependencies cannot hide a missing dependency.
+      - run: cargo clippy --locked ${{ matrix.flags }} -- -D warnings
+      - run: cargo clippy --locked --all-targets ${{ matrix.flags }} -- -D warnings
+      - run: cargo test --locked ${{ matrix.flags }}
