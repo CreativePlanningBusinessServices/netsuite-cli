@@ -49,9 +49,43 @@ published for:
 - `netsuite-cli-v0.1.0-aarch64-apple-darwin.zip` (Apple Silicon Mac)
 - `netsuite-cli-v0.1.0-x86_64-apple-darwin.zip` (Intel Mac)
 - `netsuite-cli-v0.1.0-x86_64-pc-windows-msvc.zip` (Windows)
+- `netsuite-cli-v0.1.0-x86_64-unknown-linux-musl.zip` (Linux, x86_64)
+- `netsuite-cli-v0.1.0-aarch64-unknown-linux-musl.zip` (Linux, arm64)
 
 Once installed, `netsuite-cli update` checks GitHub Releases for a newer version and installs it
 in place — see [Updating](#updating).
+
+## Linux, containers and cloud sessions
+
+The Linux binaries (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`) are static, so they
+run on any distribution, including Alpine and minimal images.
+
+```bash
+# or, without `gh`, the zip from https://github.com/CreativePlanningBusinessServices/netsuite-cli/releases
+gh release download -R CreativePlanningBusinessServices/netsuite-cli --pattern "*$(uname -m)-unknown-linux-musl*"
+unzip -o netsuite-cli-*.zip && install -m 0755 netsuite-cli "$HOME/.local/bin/"
+
+export NETSUITE_CLI_SECRET_STORE=file
+az keyvault secret show --vault-name <vault> --name <secret> --query value -o tsv |
+  netsuite-cli account add prod --account-id 1234567 --flow m2m \
+    --client-id <CLIENT_ID> --cert-id <CERT_ID> --key -
+```
+
+- **Credentials:** Linux has no credential store that works without a desktop login, so commands
+  that need one fail until `NETSUITE_CLI_SECRET_STORE=file` is set. That keeps credentials in
+  `~/.config/netsuite-cli/secrets/`, one file each, readable only by you and **not encrypted**.
+  Anything running as the same user can read them, so use a low-privilege credential made for
+  this purpose. To keep them off the disk, mount a tmpfs at `~/.config/netsuite-cli`.
+- **Use `--flow m2m`** for unattended work. `--key -` reads the private key from stdin.
+- **Browser logins** (`account login`, `--flow auth-code`, `account soap-auth`) need a person:
+  add `--paste` and open the printed URL on any machine. NetSuite replaces the auth-code refresh
+  token on each use, so do not copy an account between machines.
+- **Setup scripts:** some cloud environments run the setup script before environment variables
+  are set, and save its files for later sessions. Install the binary there, and add accounts in a
+  step that runs in each session, such as a Claude Code SessionStart hook.
+- **Network:** `HTTPS_PROXY` is honored, and the system CA store is trusted as well as the
+  built-in roots, so a proxy that inspects HTTPS works. Allow
+  `<account>.suitetalk.api.netsuite.com` and `<account>.restlets.api.netsuite.com`.
 
 ## NetSuite setup
 
@@ -304,7 +338,7 @@ Every command that talks to NetSuite resolves which account to use in this order
 The first account you `account add` automatically becomes the default. Credentials are never
 stored in the config file — only the alias, NetSuite account ID, and flow type live in
 `config.toml`; OAuth secrets live in the OS keychain (Keychain on macOS, Credential Manager on
-Windows).
+Windows), or in files on [Linux](#linux-containers-and-cloud-sessions).
 
 ```bash
 netsuite-cli --account sandbox record list customer --q 'email CONTAIN "@acme.com"'
